@@ -1,32 +1,55 @@
 """
-core/client.py
+platform/telegram.py
 
-Bot client (in-memory session) and optional Premium user client.
-Holds the upload speed client settings and the limit mode.
+Loaded as core.client by bot.py.
+
+Telegram clients:
+    - In-memory Telegram bot client.
+    - Optional Premium user client using a MongoDB string session.
+
+Upload limits:
+    - Normal: 2000 MiB.
+    - Premium: 4000 MiB.
+
+The optional user client is used only when a valid Premium
+session and a configured Log Channel are available.
 """
 
+import asyncio
 import logging
 
 from pyrogram import Client
 
 from core import config, dbmain
 
+
 log = logging.getLogger("client")
 
-LIMIT_NORMAL = 2097152000    # 2000 MiB, Telegram maximum for normal accounts and bots
-LIMIT_PREMIUM = 4194304000   # 4000 MiB, Telegram maximum for Premium accounts
 
-# Upload speed settings. Only parameters that exist in Pyrogram 2.x / Pyrofork.
+MIB = 1024 * 1024
+
+LIMIT_NORMAL = 2000 * MIB
+LIMIT_PREMIUM = 4000 * MIB
+
+
 BOT_WORKERS = 16
-SLEEP_THRESHOLD = 10                 # FloodWait above this is raised to our own handler
-BOT_MAX_TRANSMISSIONS = 4            # parallel file uploads or downloads per client
+
+SLEEP_THRESHOLD = 10
+
+BOT_MAX_TRANSMISSIONS = 4
 USER_MAX_TRANSMISSIONS = 4
 
 
 def tgcrypto_ok():
+    """
+    Return whether TgCrypto is importable.
+    """
+
     try:
-        import tgcrypto  # noqa: F401
-        return True
+        import tgcrypto
+
+        return tgcrypto is not None
+
     except ImportError:
         return False
 
@@ -37,104 +60,324 @@ bot = Client(
     api_hash=config.API_HASH,
     bot_token=config.BOT_TOKEN,
     in_memory=True,
-    plugins=dict(root="plugins"),
+    plugins={
+        "root": "controls",
+    },
     workers=BOT_WORKERS,
     sleep_threshold=SLEEP_THRESHOLD,
     max_concurrent_transmissions=BOT_MAX_TRANSMISSIONS,
 )
 
+
 state = {
-    "user": None,       # running user Client or None
-    "premium": False,   # last result of get_me().is_premium
+    "user": None,
+    "premium": False,
     "user_name": "",
 }
 
 
+_user_lock = asyncio.Lock()
+
+
 async def _tell_admin(text):
+    """
+    Send a non-sensitive operational notice to the admin.
+    """
+
     try:
-        await bot.send_message(config.ADMIN_ID, text)
+        await bot.send_message(
+            config.ADMIN_ID,
+            text,
+        )
+
     except Exception as exc:
-        log.warning("Could not message admin: %s", type(exc).__name__)
+        log.warning(
+            "Could not notify admin: %s",
+            type(exc).__name__,
+        )
 
 
-async def start_user():
-    """Start the user client if a string session is saved. Returns True when running."""
-    session = await dbmain.get_bot_setting("string_session")
-    if not session:
-        state["user"] = None
-        state["premium"] = False
-        return False
+def _clear_user_state():
+    """
+    Reset optional user-client state.
+    """
 
-    user = Client(
-        name="user",
-        api_id=config.API_ID,
-        api_hash=config.API_HASH,
-        session_string=session,
-        in_memory=True,
-        no_updates=True,
-        sleep_threshold=SLEEP_THRESHOLD,
-        max_concurrent_transmissions=USER_MAX_TRANSMISSIONS,
-    )
-    try:
-        await user.start()
-    except Exception as exc:
-        log.warning("User client failed to start: %s", type(exc).__name__)
-        state["user"] = None
-        state["premium"] = False
-        await _tell_admin("The string session could not start. Normal mode is used. Please set a new string session.")
-        return False
-
-    state["user"] = user
-    await check_premium(notify=True)
-    return True
-
-
-async def stop_user():
-    user = state.get("user")
     state["user"] = None
     state["premium"] = False
     state["user_name"] = ""
-    if user is not None:
-        try:
+
+
+async def _dispose_user(user):
+    """
+    Stop a running user client or disconnect a partially
+    initialized client without exposing session information.
+    """
+
+    if user is None:
+        return
+
+    try:
+        if getattr(user, "is_initialized", False):
             await user.stop()
-        except Exception as exc:
-            log.warning("User client stop error: %s", type(exc).__name__)
+
+        elif getattr(user, "is_connected", False):
+            await user.disconnect()
+
+    except asyncio.CancelledError:
+        raise
+
+    except Exception as exc:
+        log.warning(
+            "Optional user client cleanup failed: %s",
+            type(exc).__name__,
+        )
+
+
+async def _start_user_unlocked():
+    """
+    Start the optional Telegram user client.
+
+    This function is called while the user-client lock is held.
+    """
+
+    current = state.get("user")
+
+    if current is not None:
+        if getattr(current, "is_connected", False):
+            return True
+
+        _clear_user_state()
+
+        await _dispose_user(current)
+
+    session = await dbmain.get_bot_setting(
+        "string_session"
+    )
+
+    if not isinstance(session, str):
+        _clear_user_state()
+        return False
+
+    session = session.strip()
+
+    if not session:
+        _clear_user_state()
+        return False
+
+    user = None
+
+    try:
+        user = Client(
+            name="user",
+            api_id=config.API_ID,
+            api_hash=config.API_HASH,
+            session_string=session,
+            in_memory=True,
+            no_updates=True,
+            sleep_threshold=SLEEP_THRESHOLD,
+            max_concurrent_transmissions=USER_MAX_TRANSMISSIONS,
+        )
+
+        authorized = await user.connect()
+
+        if not authorized:
+            raise RuntimeError(
+                "The saved user session is not authorized."
+            )
+
+        me = await user.get_me()
+
+        if me is None or getattr(me, "is_bot", False):
+            raise RuntimeError(
+                "A Telegram user session is required."
+            )
+
+        user.me = me
+
+        await user.initialize()
+
+        state["user"] = user
+
+        state["premium"] = bool(
+            getattr(me, "is_premium", False)
+        )
+
+        state["user_name"] = (
+            getattr(me, "first_name", None) or ""
+        )
+
+    except asyncio.CancelledError:
+        _clear_user_state()
+
+        await _dispose_user(user)
+
+        raise
+
+    except Exception as exc:
+        _clear_user_state()
+
+        await _dispose_user(user)
+
+        log.warning(
+            "Optional user client failed to start: %s",
+            type(exc).__name__,
+        )
+
+        await _tell_admin(
+            "The saved string session could not be started.\n\n"
+            "Normal mode is active (2000 MiB).\n"
+            "Please update the string session through /bsetting."
+        )
+
+        return False
+
+    if not state["premium"]:
+        await _tell_admin(
+            "The saved Telegram account is not Premium.\n\n"
+            "Normal mode is active (2000 MiB)."
+        )
+
+    return True
+
+
+async def start_user():
+    """
+    Start the optional user client.
+
+    Returns True when a usable Telegram user client is running.
+    Premium status is stored separately in state["premium"].
+    """
+
+    async with _user_lock:
+        return await _start_user_unlocked()
+
+
+async def _stop_user_unlocked():
+    """
+    Stop the optional user client while holding the client lock.
+    """
+
+    user = state.get("user")
+
+    _clear_user_state()
+
+    await _dispose_user(user)
+
+
+async def stop_user():
+    """
+    Stop the optional Telegram user client.
+    """
+
+    async with _user_lock:
+        await _stop_user_unlocked()
 
 
 async def restart_user():
-    await stop_user()
-    return await start_user()
+    """
+    Reload the saved user session after a /bsetting change.
+    """
+
+    async with _user_lock:
+        await _stop_user_unlocked()
+
+        return await _start_user_unlocked()
 
 
 async def check_premium(notify=True):
-    """Refresh Premium status. Falls back to normal mode on any problem."""
-    user = state.get("user")
-    if user is None:
-        state["premium"] = False
-        return False
-    try:
-        me = await user.get_me()
-        state["premium"] = bool(getattr(me, "is_premium", False))
-        state["user_name"] = me.first_name or ""
-    except Exception as exc:
-        log.warning("Premium check failed: %s", type(exc).__name__)
-        state["premium"] = False
+    """
+    Refresh the Premium status of the running user client.
 
-    if not state["premium"] and notify:
-        await _tell_admin("The string session account is not Premium or cannot be checked. Normal mode (2000 MiB) is used.")
-    return state["premium"]
+    Any failure safely falls back to normal upload limits.
+    """
+
+    async with _user_lock:
+        user = state.get("user")
+
+        if user is None:
+            state["premium"] = False
+            state["user_name"] = ""
+
+            return False
+
+        if not getattr(user, "is_connected", False):
+            state["premium"] = False
+            state["user_name"] = ""
+
+            return False
+
+        try:
+            me = await user.get_me()
+
+            state["premium"] = bool(
+                me is not None
+                and not getattr(me, "is_bot", False)
+                and getattr(me, "is_premium", False)
+            )
+
+            state["user_name"] = (
+                getattr(me, "first_name", None) or ""
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+            log.warning(
+                "Premium status check failed: %s",
+                type(exc).__name__,
+            )
+
+            state["premium"] = False
+
+        premium = state["premium"]
+
+    if not premium and notify:
+        await _tell_admin(
+            "The string session account is not Premium "
+            "or its Premium status could not be verified.\n\n"
+            "Normal mode is active (2000 MiB)."
+        )
+
+    return premium
 
 
 async def get_limit():
     """
-    Returns (limit_bytes, premium_mode).
-    Premium mode needs: running user client, Premium account, Log Channel set.
+    Return (limit_bytes, premium_mode).
+
+    Premium mode requires:
+        - A connected Telegram user client.
+        - A verified Premium account.
+        - A configured Log Channel.
+
+    Without these requirements, normal mode is used.
     """
-    log_channel = await dbmain.get_bot_setting("log_channel")
-    if state.get("user") is not None and state.get("premium") and log_channel:
-        return LIMIT_PREMIUM, True
-    return LIMIT_NORMAL, False
+
+    user = state.get("user")
+
+    if user is None:
+        return LIMIT_NORMAL, False
+
+    if not state.get("premium"):
+        return LIMIT_NORMAL, False
+
+    if not getattr(user, "is_connected", False):
+        return LIMIT_NORMAL, False
+
+    log_channel = await dbmain.get_bot_setting(
+        "log_channel"
+    )
+
+    if not log_channel:
+        return LIMIT_NORMAL, False
+
+    return LIMIT_PREMIUM, True
 
 
 def get_user_client():
+    """
+    Return the currently running optional user client.
+    """
+
     return state.get("user")
