@@ -251,9 +251,6 @@ RUN set -eu; \
     for file in \
         /app/bot.py \
         /app/requirements.txt \
-        /app/scripts/fix_r15.py \
-        /app/scripts/fix_r16.py \
-        /app/scripts/fix_r17.py \
         /app/core/client.py \
         /app/handlers/resolver.py \
         /app/handlers/diskwala.py \
@@ -276,181 +273,31 @@ RUN set -eu; \
 RUN python -m compileall -q \
     /app/bot.py \
     /app/core \
-    /app/handlers \
-    /app/scripts/fix_r15.py \
-    /app/scripts/fix_r16.py \
-    /app/scripts/fix_r17.py
+    /app/handlers
 
 # ============================================================
-# STEP 1: V15 installation
+# Browser recovery V15, V16, V17 and V18.1
+# Merged into handlers/diskwala.py: no patch scripts run here.
 # ============================================================
-
-RUN echo "INSTALLING BROWSER RECOVERY V15" && \
-    python -u /app/scripts/fix_r15.py
 
 RUN grep -Fq \
     "DISKWALA_BROWSER_RECOVERY_V15" \
     /app/handlers/diskwala.py && \
     echo "[OK] V15 installed"
 
-# ============================================================
-# STEP 2: V16 installation with compatibility correction
-# ============================================================
-
-RUN python -u - <<'PYTHON'
-import ast
-import sys
-
-from textwrap import dedent, indent
-
-sys.path.insert(0, "/app/scripts")
-
-import fix_r16
-
-
-print("=" * 60)
-print("INSTALLING BROWSER RECOVERY V16")
-print("=" * 60)
-
-
-original_insert_after = fix_r16.insert_after
-
-
-def corrected_insert_after(source, marker, block):
-
-    metadata_marker = (
-        "nodes = list(_file_nodes(payload))"
-    )
-
-    if marker != metadata_marker:
-
-        return original_insert_after(
-            source,
-            marker,
-            block,
-        )
-
-    tree = ast.parse(source)
-
-    functions = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(
-            node,
-            (
-                ast.FunctionDef,
-                ast.AsyncFunctionDef,
-            ),
-        )
-        and node.name == "process_response"
-    ]
-
-    if len(functions) != 1:
-
-        raise RuntimeError(
-            "Cannot identify process_response"
-        )
-
-    function = functions[0]
-
-    matches = []
-
-    expected = ast.dump(
-        ast.parse(metadata_marker)
-    )
-
-    for node in ast.walk(function):
-
-        if not isinstance(node, ast.Assign):
-            continue
-
-        statement = ast.get_source_segment(
-            source,
-            node,
-        )
-
-        if not statement:
-            continue
-
-        try:
-
-            actual = ast.dump(
-                ast.parse(statement.strip())
-            )
-
-        except SyntaxError:
-            continue
-
-        if actual == expected:
-            matches.append(node)
-
-    if len(matches) != 1:
-
-        raise RuntimeError(
-            "Cannot uniquely locate metadata capture"
-        )
-
-    node = matches[0]
-
-    lines = source.splitlines(
-        keepends=True
-    )
-
-    formatted = indent(
-        dedent(block).strip("\n"),
-        " " * node.col_offset,
-    )
-
-    lines.insert(
-        node.end_lineno,
-        "\n" + formatted + "\n",
-    )
-
-    updated = "".join(lines)
-
-    ast.parse(updated)
-
-    print("[OK] V16 insertion point corrected")
-
-    return updated
-
-
-fix_r16.insert_after = corrected_insert_after
-
-fix_r16.install()
-
-print("[OK] V16 installation finished")
-PYTHON
 
 RUN grep -Fq \
     "DISKWALA_BROWSER_RECOVERY_V16" \
     /app/handlers/diskwala.py && \
     echo "[OK] V16 installed"
 
-# ============================================================
-# STEP 3: V17 installation
-# ============================================================
-
-RUN echo "==================================================" && \
-    echo "INSTALLING BROWSER RECOVERY V17" && \
-    echo "==================================================" && \
-    python -u /app/scripts/fix_r17.py
-
-# ============================================================
-# Verify V17 repeated execution
-# ============================================================
-
-RUN python -u /app/scripts/fix_r17.py
 
 # ============================================================
 # Verify final resolver syntax
 # ============================================================
 
 RUN python -m py_compile \
-    /app/handlers/diskwala.py \
-    /app/scripts/fix_r15.py \
-    /app/scripts/fix_r16.py \
-    /app/scripts/fix_r17.py
+    /app/handlers/diskwala.py
 
 # ============================================================
 # Verify all recovery layers
@@ -462,6 +309,7 @@ RUN set -eu; \
         "DISKWALA_BROWSER_RECOVERY_V15" \
         "DISKWALA_BROWSER_RECOVERY_V16" \
         "DISKWALA_BROWSER_RECOVERY_V17" \
+        "DISKWALA_BROWSER_RECOVERY_V18" \
         "V15 BROWSER RECOVERY ACTIVE" \
         "V16 BROWSER RECOVERY ACTIVE" \
         "V17 BROWSER RECOVERY ACTIVE" \
@@ -474,8 +322,8 @@ RUN set -eu; \
         "V16 DOWNLOAD URL ACCEPTED" \
         "V16 FIRST PARTY HTTP ERROR" \
         "V16 FINAL SUMMARY" \
-        "V17 CONTROL" \
-        "V17 MATCH SUMMARY"; \
+        "V18 CONTROL" \
+        "V18 MATCH SUMMARY"; \
     do \
         if ! grep -Fq "$marker" "$RESOLVER"; then \
             echo "[ERROR] Missing marker: $marker"; \
