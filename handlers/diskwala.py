@@ -958,6 +958,593 @@ def _build_item(
 # Browser resolver
 # ============================================================
 
+# DISKWALA_BROWSER_RECOVERY_V17
+
+import unicodedata
+
+
+def _v17_normalize(value):
+    """Normalize browser control labels."""
+
+    if not isinstance(value, str):
+        return ""
+
+    value = unicodedata.normalize(
+        "NFKC",
+        value,
+    )
+
+    value = value.casefold()
+
+    value = re.sub(
+        r"[\u200b-\u200f\u2060\ufeff]",
+        "",
+        value,
+    )
+
+    value = re.sub(
+        r"[_\-]+",
+        " ",
+        value,
+    )
+
+    value = re.sub(
+        r"[^\w\s]",
+        " ",
+        value,
+    )
+
+    return " ".join(value.split())
+
+
+def _v17_clean_label(value, filename=""):
+    """Remove filename and file-size decorations."""
+
+    if not isinstance(value, str):
+        return ""
+
+    value = unicodedata.normalize(
+        "NFKC",
+        value,
+    ).casefold()
+
+    if isinstance(filename, str) and filename.strip():
+
+        filename = unicodedata.normalize(
+            "NFKC",
+            filename.strip(),
+        ).casefold()
+
+        if len(filename) >= 3:
+            value = value.replace(
+                filename,
+                " ",
+            )
+
+    value = re.sub(
+        r"(?<!\w)"
+        r"\d+(?:[.,]\d+)?\s*"
+        r"(?:bytes?|kb|mb|gb|tb|kib|mib|gib|tib)"
+        r"(?!\w)",
+        " ",
+        value,
+        flags=re.I,
+    )
+
+    return _v17_normalize(value)
+
+
+_V17_ALLOWED_LABELS = frozenset({
+    "download",
+    "download now",
+    "download file",
+    "download file now",
+    "download this file",
+    "download your file",
+    "download the file",
+    "download original",
+    "download original file",
+    "download video",
+    "download audio",
+    "download image",
+    "download document",
+    "download button",
+    "download btn",
+    "direct download",
+    "direct download file",
+    "download directly",
+    "free download",
+    "free download now",
+    "download for free",
+    "download free",
+    "download free now",
+    "download file for free",
+    "start download",
+    "start download now",
+    "start downloading",
+    "start file download",
+    "get download link",
+    "get direct download link",
+    "generate download link",
+    "generate direct download link",
+    "create download link",
+    "continue to download",
+    "continue download",
+    "download to device",
+    "download to computer",
+    "download to your device",
+    "download on browser",
+    "download in browser",
+    "download via browser",
+    "download through browser",
+    "download from browser",
+    "download using browser",
+    "browser download",
+    "web download",
+    "download via web",
+    "download on web",
+    "normal download",
+    "standard download",
+    "download original quality",
+    "click to download",
+    "click here to download",
+    "click here to download file",
+    "download this video",
+    "download this image",
+    "download this document",
+    "download to local storage",
+    "save and download",
+    "file download",
+    "download link",
+    "download slowly",
+    "slow download",
+    "download anyway",
+})
+
+
+_V17_BLOCKED_GROUPS = {
+    "application": (
+        "download app",
+        "download the app",
+        "download our app",
+        "download application",
+        "download apk",
+        "download manager",
+        "open in app",
+        "get the app",
+        "install",
+        "play store",
+        "app store",
+        "google play",
+        "extension",
+        "android app",
+        "ios app",
+        "desktop app",
+    ),
+
+    "subscription": (
+        "premium",
+        "subscribe",
+        "subscription",
+        "upgrade",
+        "purchase",
+        "payment",
+        "buy now",
+        "paid download",
+        "checkout",
+    ),
+
+    "authentication": (
+        "sign in",
+        "sign up",
+        "log in",
+        "login",
+        "register",
+        "create account",
+        "authenticate",
+    ),
+
+    "advertisement": (
+        "advertisement",
+        "sponsored",
+        "watch ad",
+        "watch ads",
+        "claim reward",
+    ),
+
+    "unrelated": (
+        "cancel",
+        "delete",
+        "remove",
+        "report",
+        "logout",
+        "log out",
+        "download history",
+        "download settings",
+        "download statistics",
+    ),
+}
+
+
+def _v17_safe_label_summary(values):
+    """
+    Return only recognized diagnostic words.
+
+    No URLs, filenames, IDs, query strings or arbitrary
+    browser text are exposed in application logs.
+    """
+
+    vocabulary = {
+        "download",
+        "downloads",
+        "downloading",
+        "file",
+        "free",
+        "now",
+        "direct",
+        "original",
+        "browser",
+        "web",
+        "video",
+        "audio",
+        "image",
+        "document",
+        "app",
+        "application",
+        "android",
+        "ios",
+        "apk",
+        "install",
+        "premium",
+        "fast",
+        "slow",
+        "standard",
+        "normal",
+        "button",
+        "link",
+        "generate",
+        "create",
+        "start",
+        "continue",
+        "click",
+        "here",
+        "device",
+        "computer",
+        "login",
+        "sign",
+        "register",
+        "open",
+        "manager",
+        "store",
+        "play",
+        "subscribe",
+        "advertisement",
+        "with",
+        "without",
+        "using",
+        "via",
+        "in",
+        "on",
+        "to",
+        "for",
+        "your",
+        "this",
+        "the",
+        "get",
+        "save",
+    }
+
+    result = []
+
+    for value in values:
+
+        text = _v17_normalize(value)
+
+        tokens = []
+
+        for token in text.split()[:16]:
+
+            if token in vocabulary:
+                tokens.append(token)
+
+            elif token.isdigit():
+                tokens.append("<number>")
+
+            else:
+                tokens.append("<other>")
+
+        if tokens:
+            summarized = " ".join(tokens)
+
+            if summarized not in result:
+                result.append(summarized)
+
+    return " | ".join(result[:4])[:240] or "unknown"
+
+
+# DISKWALA_BROWSER_RECOVERY_V18
+
+_V18_EXTRA_LABELS = frozenset({
+    "download this file",
+    "download the file",
+    "download your file",
+    "download original file",
+    "download original file now",
+    "download file here",
+    "download file directly",
+    "download file for free",
+    "download this file now",
+    "download the file now",
+    "download your file now",
+    "click to download file",
+    "click to download the file",
+    "click to download this file",
+    "click to download your file",
+    "click here to download file",
+    "click here to download the file",
+    "click here to download this file",
+    "click here to download your file",
+    "tap to download",
+    "tap to download file",
+    "tap to download this file",
+    "tap here to download",
+    "tap here to download file",
+    "press to download",
+    "press to download file",
+    "start file download",
+    "start downloading file",
+    "start downloading this file",
+    "start downloading the file",
+    "continue to download file",
+    "continue to download this file",
+    "continue to download the file",
+    "download with browser",
+    "download with your browser",
+    "download using web browser",
+    "download using your browser",
+    "download using the browser",
+    "download through your browser",
+    "download via web browser",
+    "download in web browser",
+    "download in your browser",
+    "download from web browser",
+    "download on this device",
+    "download to this device",
+    "download to my device",
+    "download to your computer",
+    "download to local device",
+    "download to local storage",
+    "download to device storage",
+    "download directly to device",
+    "save file",
+    "save this file",
+    "save the file",
+    "save to device",
+    "save to your device",
+    "get file",
+    "get this file",
+    "get the file",
+    "free file download",
+    "direct file download",
+    "download file via browser",
+    "download file in browser",
+    "download file using browser",
+})
+
+
+_V18_EXTRA_BLOCKED = (
+    "download app",
+    "download application",
+    "download our app",
+    "download the app",
+    "download android app",
+    "download ios app",
+    "download apk",
+    "download manager",
+    "open app",
+    "open in app",
+    "install app",
+    "install application",
+    "play store",
+    "google play",
+    "app store",
+    "get the app",
+    "desktop client",
+    "browser extension",
+    "download software",
+    "subscription",
+    "premium",
+    "upgrade",
+    "purchase",
+    "payment",
+    "checkout",
+    "sign in",
+    "sign up",
+    "login",
+    "log in",
+    "register",
+    "authenticate",
+    "advertisement",
+    "sponsored",
+    "watch ad",
+    "watch ads",
+    "claim reward",
+    "delete file",
+    "remove file",
+    "report file",
+    "download history",
+    "download settings",
+    "cancel download",
+    "pause download",
+    "stop download",
+)
+
+
+def _v17_classify_control(labels, filename=""):
+    """
+    V18.1 classifier with backwards-compatible V17 signature.
+
+    Returns:
+        accepted, reason, normalized_label
+    """
+
+    if not isinstance(labels, (list, tuple)):
+        return False, "invalid_labels", ""
+
+    raw_labels = []
+    normalized = []
+
+    for value in labels:
+
+        if not isinstance(value, str):
+            continue
+
+        raw = _v17_normalize(value)
+
+        if raw:
+            raw_labels.append(raw)
+
+        cleaned = _v17_clean_label(
+            value,
+            filename,
+        )
+
+        if cleaned and cleaned not in normalized:
+            normalized.append(cleaned)
+
+    if not normalized:
+        return False, "empty", ""
+
+    raw_combined = " ".join(raw_labels)
+
+    combined = " ".join(normalized)
+
+    if not re.search(
+        r"\b(?:download|downloading|save|get)\b",
+        combined,
+    ):
+        return False, "not_download", ""
+
+    # Preserve existing V17 blocked categories.
+
+    for category, phrases in _V17_BLOCKED_GROUPS.items():
+
+        for phrase in phrases:
+
+            pattern = (
+                r"(?<!\w)"
+                + re.escape(phrase)
+                + r"(?!\w)"
+            )
+
+            if re.search(pattern, raw_combined):
+                return False, category, ""
+
+    # Additional application, subscription and
+    # unrelated-control protection.
+
+    for phrase in _V18_EXTRA_BLOCKED:
+
+        pattern = (
+            r"(?<!\w)"
+            + re.escape(phrase)
+            + r"(?!\w)"
+        )
+
+        if re.search(pattern, raw_combined):
+            return False, "blocked_action", ""
+
+    # Reject application-related controls even when
+    # another attribute contains a valid download label.
+
+    if re.search(
+        r"\b(?:app|apk|application|installer)\b",
+        raw_combined,
+    ):
+        return False, "application", ""
+
+    # Reject instructions and unavailable actions.
+
+    if re.search(
+        r"\b(?:cannot|unavailable|expired|denied|restricted)\b"
+        r"|\b(?:not available|not allowed|not supported)\b",
+        raw_combined,
+    ):
+        return False, "unavailable", ""
+
+    for text in normalized:
+
+        if len(text) > 110:
+            continue
+
+        if text in _V17_ALLOWED_LABELS:
+            return True, "v17_recognized", text
+
+        if text in _V18_EXTRA_LABELS:
+            return True, "v18_recognized", text
+
+        if re.fullmatch(
+            r"(?:free |direct |normal |standard )?"
+            r"download"
+            r"(?: this| your| the| original)?"
+            r"(?: file| video| image| audio| document)?"
+            r"(?: now| for free| directly)?",
+            text,
+        ):
+            return True, "file_action", text
+
+        if re.fullmatch(
+            r"(?:click|tap|press)"
+            r"(?: here)?"
+            r" to download"
+            r"(?: this| your| the)?"
+            r"(?: file| video| image| audio| document)?"
+            r"(?: now)?",
+            text,
+        ):
+            return True, "interactive_action", text
+
+        if re.fullmatch(
+            r"download"
+            r"(?: file)?"
+            r" (?:in|via|using|through|on|with|from)"
+            r" (?:your |the )?"
+            r"(?:web )?browser"
+            r"(?: now)?",
+            text,
+        ):
+            return True, "browser_action", text
+
+        if re.fullmatch(
+            r"(?:get|generate|create)"
+            r" (?:a |the )?"
+            r"(?:direct )?"
+            r"download link",
+            text,
+        ):
+            return True, "link_action", text
+
+        if re.fullmatch(
+            r"(?:start|continue)"
+            r"(?: to)?"
+            r" download(?:ing)?"
+            r"(?: this| your| the)?"
+            r"(?: file)?",
+            text,
+        ):
+            return True, "start_action", text
+
+        if re.fullmatch(
+            r"save"
+            r"(?: this| your| the)?"
+            r" file"
+            r"(?: to (?:your |this )?device)?",
+            text,
+        ):
+            return True, "save_action", text
+
+    return False, "unknown_label", ""
+
 class DiskwalaResolver:
 
     WAIT_SECONDS = 25
@@ -1227,7 +1814,66 @@ class DiskwalaResolver:
 
                             return
 
+
+                    if (
+                        first_party
+                        and not is_metadata
+                        and isinstance(payload, dict)
+                    ):
+                        v15_known_fields = {
+                            "data",
+                            "result",
+                            "file",
+                            "fileInfo",
+                            "download",
+                            "downloadUrl",
+                            "download_url",
+                            "downloadLink",
+                            "url",
+                            "link",
+                            "href",
+                            "signedUrl",
+                            "signed_url",
+                            "presignedUrl",
+                            "success",
+                            "status",
+                            "error",
+                            "message",
+                            "access",
+                            "canDownload",
+                            "downloadAllowed",
+                        }
+
+                        v15_keys = sorted(
+                            key
+                            for key in payload
+                            if key in v15_known_fields
+                        )
+
+                        log.info(
+                            "V15 OTHER JSON | "
+                            "fields=%s total=%d",
+                            ",".join(v15_keys) or "other",
+                            len(payload),
+                        )
+
                     nodes = list(_file_nodes(payload))
+
+                    if (
+                        is_metadata
+                        and len(nodes) == 1
+                        and isinstance(nodes[0], dict)
+                    ):
+                        v16_file_info.clear()
+
+                        v16_file_info.update(nodes[0])
+
+                        log.info(
+                            "V16 FILE METADATA SAVED | "
+                            "has_name=%s has_size=%s",
+                            bool(v16_file_info.get("name")),
+                            bool(v16_file_info.get("size")),
+                        )
 
                     # =========================================
                     # V13.1 SAFE METADATA DIAGNOSTICS
@@ -1467,7 +2113,876 @@ class DiskwalaResolver:
 
                 return has_result()
 
-            page.on("response", on_response)
+            # DISKWALA_BROWSER_RECOVERY_V15
+
+            log.info(
+                "V15 BROWSER RECOVERY ACTIVE"
+            )
+
+            # DISKWALA_BROWSER_RECOVERY_V16
+
+            log.info("V16 BROWSER RECOVERY ACTIVE")
+            log.info("V17 BROWSER RECOVERY ACTIVE")
+            log.info("V18.1 BROWSER RECOVERY ACTIVE")
+
+            v16_file_info = {}
+
+            v16_scan_count = 0
+
+            v16_successful_clicks = 0
+
+            v16_failed_clicks = 0
+
+            v16_download_urls = set()
+
+            v16_last_scan = {}
+
+            v16_seen_http_errors = set()
+
+            v16_click_attempts = {}
+
+            v16_action_pages = set()
+
+
+            def v16_allowed_url(value):
+                try:
+                    parsed = urlsplit(value)
+
+                    return (
+                        parsed.scheme == "https"
+                        and parsed.hostname is not None
+                        and parsed.username is None
+                        and parsed.password is None
+                        and parsed.port in (None, 443)
+                        and _host_matches(parsed.hostname)
+                    )
+
+                except (ValueError, TypeError, AttributeError):
+                    return False
+
+
+            def v16_store_candidate(value, source):
+                """
+                Add a validated download URL to the original resolver.
+
+                Never manufacture a URL from a file identifier.
+                """
+
+                if not isinstance(value, str):
+                    return False
+
+                value = value.strip()
+
+                if not value or len(value) > 32768:
+                    return False
+
+                if value in failed_urls:
+                    return False
+
+                if value in v16_download_urls:
+                    return False
+
+                try:
+                    if not _valid_file_url(value, share_url):
+                        log.info(
+                            "V16 DOWNLOAD URL REJECTED | source=%s",
+                            source,
+                        )
+                        return False
+
+                    if not v16_file_info:
+                        log.info(
+                            "V16 DOWNLOAD URL SKIPPED | "
+                            "missing file metadata"
+                        )
+                        return False
+
+                    info = dict(v16_file_info)
+
+                    info["download_url"] = value
+
+                    priority = 15
+
+                    if value == self.previous_url:
+                        priority += 200
+
+                    existing = candidates.get(value)
+
+                    if existing is None or existing["priority"] > priority:
+                        candidates[value] = {
+                            "priority": priority,
+                            "payload": {
+                                "fileInfo": info,
+                            },
+                            "field": "download_url",
+                        }
+
+                    v16_download_urls.add(value)
+
+                    log.info(
+                        "V16 DOWNLOAD URL ACCEPTED | "
+                        "source=%s candidates=%d",
+                        source,
+                        len(candidates),
+                    )
+
+                    return True
+
+                except Exception as exc:
+                    log.warning(
+                        "V16 URL PROCESSING ERROR | type=%s",
+                        type(exc).__name__,
+                    )
+
+                    return False
+
+
+            def v16_http_diagnostic(response):
+                """
+                Classify first-party HTTP failures.
+
+                Do not log complete URLs, query strings, tokens,
+                cookies, file IDs or response body values.
+                """
+
+                try:
+                    if response.status < 400:
+                        return
+
+                    if not _host_matches(_safe_host(response.url)):
+                        return
+
+                    path = urlsplit(response.url).path.lower()
+
+                    categories = (
+                        "download",
+                        "file",
+                        "share",
+                        "session",
+                        "auth",
+                        "account",
+                        "user",
+                        "config",
+                        "token",
+                        "payment",
+                        "subscription",
+                    )
+
+                    category = next(
+                        (
+                            item
+                            for item in categories
+                            if item in path
+                        ),
+                        "other",
+                    )
+
+                    key = (
+                        response.status,
+                        response.request.method,
+                        category,
+                    )
+
+                    if key in v16_seen_http_errors:
+                        return
+
+                    v16_seen_http_errors.add(key)
+
+                    log.warning(
+                        "V16 FIRST PARTY HTTP ERROR | "
+                        "status=%d method=%s category=%s",
+                        response.status,
+                        response.request.method,
+                        category,
+                    )
+
+                except Exception as exc:
+                    log.warning(
+                        "V16 HTTP DIAGNOSTIC ERROR | type=%s",
+                        type(exc).__name__,
+                    )
+
+            v15_seen_actions = set()
+            v15_download_events = 0
+            v15_observed_pages = set()
+
+
+            def v15_allowed_page(current_page):
+                try:
+                    parsed = urlsplit(current_page.url)
+
+                    return (
+                        parsed.scheme == "https"
+                        and parsed.port in (None, 443)
+                        and _host_matches(parsed.hostname)
+                    )
+
+                except (ValueError, TypeError, AttributeError):
+                    return False
+
+
+            def v15_download_received(download):
+                nonlocal v15_download_events
+
+                v15_download_events += 1
+
+                try:
+                    value = download.url
+
+                    first_party = _host_matches(
+                        _safe_host(value)
+                    )
+
+                    log.info(
+                        "V15 DOWNLOAD EVENT | "
+                        "first_party=%s count=%d",
+                        first_party,
+                        v15_download_events,
+                    )
+
+                    source_page = download.page
+
+                    if id(source_page) not in v16_action_pages:
+                        log.info(
+                            "V16 DOWNLOAD EVENT SKIPPED | "
+                            "unrelated page"
+                        )
+                        return
+
+                    if not v15_allowed_page(source_page):
+                        log.info(
+                            "V16 DOWNLOAD EVENT SKIPPED | "
+                            "untrusted page"
+                        )
+                        return
+
+                    if not isinstance(value, str):
+                        return
+
+                    if value.startswith("blob:"):
+                        log.info(
+                            "V16 BLOB DOWNLOAD DETECTED | "
+                            "no reusable HTTP URL"
+                        )
+                        return
+
+                    if not value.startswith("https://"):
+                        return
+
+                    v16_store_candidate(
+                        value,
+                        "browser_download",
+                    )
+
+                except Exception as exc:
+                    log.warning(
+                        "V16 DOWNLOAD EVENT ERROR | type=%s",
+                        type(exc).__name__,
+                    )
+
+
+            def v15_register_page(current_page):
+                page_id = id(current_page)
+
+                if page_id in v15_observed_pages:
+                    return
+
+                v15_observed_pages.add(page_id)
+
+                current_page.on(
+                    "download",
+                    v15_download_received,
+                )
+
+                log.info(
+                    "V15 PAGE REGISTERED | count=%d",
+                    len(v15_observed_pages),
+                )
+
+
+            def v15_request_failed(request):
+                try:
+                    resource = request.resource_type
+
+                    if resource not in (
+                        "xhr",
+                        "fetch",
+                        "document",
+                        "media",
+                    ):
+                        return
+
+                    first_party = _host_matches(
+                        _safe_host(request.url)
+                    )
+
+                    log.warning(
+                        "V15 REQUEST FAILED | "
+                        "method=%s resource=%s first_party=%s",
+                        request.method,
+                        resource,
+                        first_party,
+                    )
+
+                except Exception:
+                    pass
+
+
+            def v15_response_received(response):
+                try:
+                    request = response.request
+
+                    resource = request.resource_type
+
+                    status = response.status
+
+                    first_party = _host_matches(
+                        _safe_host(response.url)
+                    )
+
+                    if status >= 400:
+                        log.warning(
+                            "V15 HTTP ERROR | "
+                            "status=%d method=%s resource=%s "
+                            "first_party=%s metadata=%s",
+                            status,
+                            request.method,
+                            resource,
+                            first_party,
+                            _is_temp_info_url(response.url),
+                        )
+
+                    elif (
+                        first_party
+                        and resource in (
+                            "xhr",
+                            "fetch",
+                            "document",
+                            "media",
+                        )
+                    ):
+                        mime = (
+                            response.headers
+                            .get("content-type", "")
+                            .split(";")[0]
+                            .strip()
+                            .lower()
+                        )
+
+                        if not re.fullmatch(
+                            r"[a-z0-9.+-]+/[a-z0-9.+-]+",
+                            mime,
+                        ):
+                            mime = "unknown"
+
+                        log.info(
+                            "V15 NETWORK RESPONSE | "
+                            "status=%d method=%s resource=%s "
+                            "mime=%s metadata=%s",
+                            status,
+                            request.method,
+                            resource,
+                            mime,
+                            _is_temp_info_url(response.url),
+                        )
+
+                except Exception as exc:
+                    log.warning(
+                        "V15 NETWORK DIAGNOSTIC ERROR | type=%s",
+                        type(exc).__name__,
+                    )
+
+                # Preserve original V13 response processing,
+                # including URL checks and attachment handling.
+                v16_http_diagnostic(response)
+
+                on_response(response)
+
+
+            async def v15_click_download(current_page):
+                nonlocal v16_scan_count
+                nonlocal v16_successful_clicks
+                nonlocal v16_failed_clicks
+
+                if current_page.is_closed():
+                    return False
+
+                if not v15_allowed_page(current_page):
+                    return False
+
+                if has_result():
+                    return False
+
+                if not v16_file_info:
+                    return False
+
+                if loop.time() >= deadline:
+                    return False
+
+                if len(v15_seen_actions) >= 4:
+                    return False
+
+                v16_scan_count += 1
+
+                frames = list(current_page.frames)
+
+                for frame in frames[:10]:
+
+                    if loop.time() >= deadline:
+                        return False
+
+                    if has_result():
+                        return False
+
+                    if frame.is_detached():
+                        continue
+
+                    if not v16_allowed_url(frame.url):
+                        continue
+
+                    try:
+                        controls = frame.locator(
+                            "button, "
+                            "a[href], "
+                            "[role='button'], "
+                            "[role='link'], "
+                            "input[type='button'], "
+                            "input[type='submit'], "
+                            "[data-testid*='download' i], "
+                            "[aria-label*='download' i], "
+                            "[title*='download' i], "
+                            "[download], "
+                            "[onclick], "
+                            "[tabindex='0']"
+                        )
+
+                        # Obtain all relevant control information in one
+                        # browser evaluation instead of reading individual
+                        # locators with 500 ms timeouts.
+
+                        results = await controls.evaluate_all(
+                            'elements => {\n    const inspect = \n(el) => {\n    if (!el || !el.isConnected) {\n        return null;\n    }\n\n    const style = window.getComputedStyle(el);\n    const rect = el.getBoundingClientRect();\n\n    if (\n        style.display === "none" ||\n        style.visibility === "hidden" ||\n        Number(style.opacity) === 0 ||\n        rect.width < 2 ||\n        rect.height < 2 ||\n        el.closest("[hidden],[inert]")\n    ) {\n        return null;\n    }\n\n    const tag = el.tagName.toLowerCase();\n\n    const role = (\n        el.getAttribute("role") || ""\n    ).toLowerCase();\n\n    const hasClick = (\n        typeof el.onclick === "function" ||\n        el.hasAttribute("onclick")\n    );\n\n    const pointer = style.cursor === "pointer";\n\n    const interactive = (\n        tag === "button" ||\n        (\n            tag === "input" &&\n            ["submit", "button"].includes(el.type)\n        ) ||\n        (\n            tag === "a" &&\n            el.hasAttribute("href")\n        ) ||\n        role === "button" ||\n        role === "link" ||\n        hasClick ||\n        (\n            pointer &&\n            el.tabIndex === 0\n        )\n    );\n\n    const nested = el.querySelectorAll(\n        "button,a[href],[role=\'button\']," +\n        "[role=\'link\'],input[type=\'submit\']"\n    ).length;\n\n    const disabled = Boolean(\n        el.disabled ||\n        el.matches(":disabled") ||\n        el.hasAttribute("disabled") ||\n        el.getAttribute("aria-disabled") === "true" ||\n        el.closest(\'[aria-disabled="true"]\') ||\n        style.pointerEvents === "none"\n    );\n\n    const labelledBy = (\n        el.getAttribute("aria-labelledby") || ""\n    )\n        .split(/\\s+/)\n        .filter(Boolean)\n        .map(id => {\n            const node = document.getElementById(id);\n            return node ? node.textContent : "";\n        })\n        .join(" ");\n\n    const values = [\n        el.innerText || "",\n        el.getAttribute("aria-label") || "",\n        el.getAttribute("title") || "",\n        el.getAttribute("value") || "",\n        labelledBy || ""\n    ];\n\n    const labels = values.map(\n        value => String(value || "")\n            .replace(/\\s+/g, " ")\n            .trim()\n            .slice(0, 180)\n    );\n\n    return {\n        tag: tag,\n        labels: labels,\n        href: el.getAttribute("href") || "",\n        disabled: disabled,\n        interactive: interactive,\n        nested: nested,\n        pointer: pointer,\n        onclick: hasClick,\n        role: role\n    };\n}\n;\n    const result = [];\n    for (let i = 0; i < elements.length; i++) {\n        const item = inspect(elements[i]);\n        if (!item) continue;\n        item.index = i;\n        result.push(item);\n        if (result.length >= 500) break;\n    }\n    return result;\n}'
+                        )
+
+                    except PlaywrightError as exc:
+                        log.info(
+                            "V16 FRAME SCAN ERROR | type=%s",
+                            type(exc).__name__,
+                        )
+                        continue
+
+                    if not isinstance(results, list):
+                        continue
+
+                    matched = []
+
+                    download_like = 0
+                    disabled_count = 0
+                    rejected_count = 0
+
+                    filename = str(
+                        v16_file_info.get("name")
+                        or v16_file_info.get("fileName")
+                        or ""
+                    )
+
+                    for item in results:
+
+                        if not isinstance(item, dict):
+                            continue
+
+                        labels = item.get("labels", [])
+
+                        if not isinstance(labels, list):
+                            continue
+
+                        combined = " ".join(
+                            _v17_normalize(label)
+                            for label in labels
+                            if isinstance(label, str)
+                        )
+
+                        if not re.search(
+                            r"\b(?:download|downloading)\b"
+                            r"|\b(?:save|get) (?:this |the )?file\b"
+                            r"|\bsave to (?:your )?device\b",
+                            combined,
+                        ):
+                            continue
+
+                        download_like += 1
+
+                        tag = item.get("tag", "unknown")
+
+                        if tag not in {
+                            "button",
+                            "a",
+                            "input",
+                            "div",
+                            "span",
+                        }:
+                            tag = "other"
+
+                        summary = _v17_safe_label_summary(labels)
+
+                        if item.get("disabled"):
+
+                            disabled_count += 1
+
+                            log.info(
+                                "V18 CONTROL | tag=%s "
+                                "status=disabled labels=%s",
+                                tag,
+                                summary,
+                            )
+
+                            continue
+
+                        if not item.get("interactive"):
+
+                            rejected_count += 1
+
+                            log.info(
+                                "V18 CONTROL | tag=%s "
+                                "status=rejected reason=not_interactive "
+                                "pointer=%s onclick=%s labels=%s",
+                                tag,
+                                item.get("pointer"),
+                                item.get("onclick"),
+                                summary,
+                            )
+
+                            continue
+
+                        if item.get("nested", 0) > 0:
+
+                            rejected_count += 1
+
+                            log.info(
+                                "V18 CONTROL | tag=%s "
+                                "status=rejected reason=parent_container "
+                                "nested=%d labels=%s",
+                                tag,
+                                item.get("nested", 0),
+                                summary,
+                            )
+
+                            continue
+
+                        accepted, reason, recognized = (
+                            _v17_classify_control(
+                                labels,
+                                filename,
+                            )
+                        )
+
+                        if not accepted:
+
+                            rejected_count += 1
+
+                            log.info(
+                                "V18 CONTROL | tag=%s "
+                                "status=rejected reason=%s "
+                                "interactive=%s pointer=%s "
+                                "onclick=%s words=%d labels=%s",
+                                tag,
+                                reason,
+                                item.get("interactive"),
+                                item.get("pointer"),
+                                item.get("onclick"),
+                                len(combined.split()),
+                                summary,
+                            )
+
+                            continue
+
+                        href = item.get("href", "")
+
+                        if not isinstance(href, str):
+
+                            rejected_count += 1
+
+                            continue
+
+                        if href:
+
+                            try:
+
+                                destination = urljoin(
+                                    frame.url,
+                                    href,
+                                )
+
+                                if not v16_allowed_url(destination):
+
+                                    rejected_count += 1
+
+                                    log.info(
+                                        "V18 CONTROL | tag=%s "
+                                        "status=rejected "
+                                        "reason=destination_not_allowed",
+                                        tag,
+                                    )
+
+                                    continue
+
+                            except (
+                                ValueError,
+                                TypeError,
+                                AttributeError,
+                            ):
+
+                                rejected_count += 1
+
+                                continue
+
+                        log.info(
+                            "V18 CONTROL | tag=%s "
+                            "status=accepted reason=%s labels=%s",
+                            tag,
+                            reason,
+                            summary,
+                        )
+
+                        matched.append(item)
+
+                    if len(matched) > 1:
+
+                        log.warning(
+                            "V18 AMBIGUOUS CONTROLS | count=%d",
+                            len(matched),
+                        )
+
+                        rejected_count += len(matched)
+
+                        matched.clear()
+
+                    log.info(
+                        "V18 MATCH SUMMARY | "
+                        "download_like=%d accepted=%d "
+                        "disabled=%d rejected=%d",
+                        download_like,
+                        len(matched),
+                        disabled_count,
+                        rejected_count,
+                    )
+
+                    scan_state = (
+                        len(results),
+                        download_like,
+                        len(matched),
+                        disabled_count,
+                        rejected_count,
+                    )
+
+                    frame_identity = id(frame)
+
+                    if v16_last_scan.get(frame_identity) != scan_state:
+
+                        v16_last_scan[frame_identity] = scan_state
+
+                        log.info(
+                            "V16 CONTROL SCAN | "
+                            "visible=%d download_like=%d "
+                            "matched=%d disabled=%d rejected=%d",
+                            len(results),
+                            download_like,
+                            len(matched),
+                            disabled_count,
+                            rejected_count,
+                        )
+
+                    for item in matched:
+
+                        if has_result():
+                            return False
+
+                        remaining = deadline - loop.time()
+
+                        if remaining <= 0:
+                            return False
+
+                        if current_page.is_closed():
+                            return False
+
+                        if not v15_allowed_page(current_page):
+                            return False
+
+                        if not v16_allowed_url(frame.url):
+                            continue
+
+                        index = item["index"]
+
+                        identity = (
+                            id(current_page),
+                            frame.url,
+                            item["tag"],
+                            tuple(item.get("labels", [])),
+                            item.get("href", ""),
+                        )
+
+                        if identity in v15_seen_actions:
+                            continue
+
+                        attempts = v16_click_attempts.get(
+                            identity,
+                            0,
+                        )
+
+                        if attempts >= 2:
+                            continue
+
+                        handle = None
+
+                        try:
+                            element = controls.nth(index)
+
+                            handle = await element.element_handle(
+                                timeout=max(
+                                    1,
+                                    min(
+                                        1000,
+                                        int(remaining * 1000),
+                                    ),
+                                )
+                            )
+
+                            if handle is None:
+                                continue
+
+                            # Confirm that the DOM has not replaced the
+                            # selected control with a different element.
+
+                            current = await handle.evaluate(
+                                '\n(el) => {\n    if (!el || !el.isConnected) {\n        return null;\n    }\n\n    const style = window.getComputedStyle(el);\n    const rect = el.getBoundingClientRect();\n\n    if (\n        style.display === "none" ||\n        style.visibility === "hidden" ||\n        Number(style.opacity) === 0 ||\n        rect.width < 2 ||\n        rect.height < 2 ||\n        el.closest("[hidden],[inert]")\n    ) {\n        return null;\n    }\n\n    const tag = el.tagName.toLowerCase();\n\n    const role = (\n        el.getAttribute("role") || ""\n    ).toLowerCase();\n\n    const hasClick = (\n        typeof el.onclick === "function" ||\n        el.hasAttribute("onclick")\n    );\n\n    const pointer = style.cursor === "pointer";\n\n    const interactive = (\n        tag === "button" ||\n        (\n            tag === "input" &&\n            ["submit", "button"].includes(el.type)\n        ) ||\n        (\n            tag === "a" &&\n            el.hasAttribute("href")\n        ) ||\n        role === "button" ||\n        role === "link" ||\n        hasClick ||\n        (\n            pointer &&\n            el.tabIndex === 0\n        )\n    );\n\n    const nested = el.querySelectorAll(\n        "button,a[href],[role=\'button\']," +\n        "[role=\'link\'],input[type=\'submit\']"\n    ).length;\n\n    const disabled = Boolean(\n        el.disabled ||\n        el.matches(":disabled") ||\n        el.hasAttribute("disabled") ||\n        el.getAttribute("aria-disabled") === "true" ||\n        el.closest(\'[aria-disabled="true"]\') ||\n        style.pointerEvents === "none"\n    );\n\n    const labelledBy = (\n        el.getAttribute("aria-labelledby") || ""\n    )\n        .split(/\\s+/)\n        .filter(Boolean)\n        .map(id => {\n            const node = document.getElementById(id);\n            return node ? node.textContent : "";\n        })\n        .join(" ");\n\n    const values = [\n        el.innerText || "",\n        el.getAttribute("aria-label") || "",\n        el.getAttribute("title") || "",\n        el.getAttribute("value") || "",\n        labelledBy || ""\n    ];\n\n    const labels = values.map(\n        value => String(value || "")\n            .replace(/\\s+/g, " ")\n            .trim()\n            .slice(0, 180)\n    );\n\n    return {\n        tag: tag,\n        labels: labels,\n        href: el.getAttribute("href") || "",\n        disabled: disabled,\n        interactive: interactive,\n        nested: nested,\n        pointer: pointer,\n        onclick: hasClick,\n        role: role\n    };\n}\n'
+                            )
+
+                            if not current:
+                                continue
+
+                            if current.get('disabled'):
+                                continue
+
+                            if not current.get('interactive'):
+                                continue
+
+                            if current.get('nested', 0) > 0:
+                                continue
+
+                            if current["tag"] != item["tag"]:
+                                continue
+
+                            if current["href"] != item["href"]:
+                                continue
+
+                            if current["labels"] != item["labels"]:
+                                continue
+
+                            if not await handle.is_visible():
+                                continue
+
+                            if not await handle.is_enabled():
+                                continue
+
+                            if not v15_allowed_page(current_page):
+                                return False
+
+                            if not v16_allowed_url(frame.url):
+                                continue
+
+                            if has_result():
+                                return False
+
+                            remaining = deadline - loop.time()
+
+                            if remaining <= 0:
+                                return False
+
+                            v16_click_attempts[identity] = attempts + 1
+
+                            v16_action_pages.add(id(current_page))
+
+                            log.info(
+                                "V15 DOWNLOAD ACTION | "
+                                "V16 attempting element=%s attempt=%d",
+                                item["tag"],
+                                attempts + 1,
+                            )
+
+                            await handle.click(
+                                timeout=max(
+                                    1,
+                                    min(
+                                        5000,
+                                        int(remaining * 1000),
+                                    ),
+                                )
+                            )
+
+                            v15_seen_actions.add(identity)
+
+                            v16_successful_clicks += 1
+
+                            log.info(
+                                "V16 CLICK SUCCESS | "
+                                "element=%s total=%d",
+                                item["tag"],
+                                v16_successful_clicks,
+                            )
+
+                            return True
+
+                        except PlaywrightError as exc:
+
+                            v16_failed_clicks += 1
+
+                            log.warning(
+                                "V16 CLICK FAILED | "
+                                "type=%s total=%d",
+                                type(exc).__name__,
+                                v16_failed_clicks,
+                            )
+
+                            if has_result():
+                                return True
+
+                            continue
+
+                        except (TypeError, ValueError, KeyError) as exc:
+
+                            log.warning(
+                                "V16 CONTROL ERROR | type=%s",
+                                type(exc).__name__,
+                            )
+
+                            continue
+
+                        finally:
+                            if handle is not None:
+                                try:
+                                    await handle.dispose()
+                                except PlaywrightError:
+                                    pass
+
+                return False
+
+
+            v15_register_page(page)
+
+            context.on(
+                "page",
+                v15_register_page,
+            )
+
+            context.on(
+                "requestfailed",
+                v15_request_failed,
+            )
+
+            context.on(
+                "response",
+                v15_response_received,
+            )
 
             try:
                 result = await page.goto(
@@ -1477,96 +2992,52 @@ class DiskwalaResolver:
                 )
 
                 if result is not None:
+                    status = result.status
+
                     log.info(
-                        "V13 SHARE PAGE | status=%d",
-                        result.status,
+                        "V15 SHARE PAGE | status=%d",
+                        status,
                     )
 
-                    if result.status in (404, 410):
+                    if status in (404, 410):
                         raise ResolveError(
                             "The DiskWala share link is unavailable. "
                             "[R13-404]"
                         )
 
-                    if result.status in (401, 403):
+                    if status in (401, 403):
                         raise ResolveError(
                             "DiskWala denied access to this file. "
                             "[R13-403]"
                         )
 
-                    if result.status == 429:
+                    if status == 429:
                         raise ResolveError(
                             "DiskWala is rate limiting requests. "
                             "Please try again later. [R13-429]"
                         )
 
-                    if result.status >= 500:
+                    if status >= 500:
                         raise ResolveError(
                             "DiskWala is temporarily unavailable. "
                             "[R13-500]"
                         )
 
                 loop = asyncio.get_running_loop()
+
                 deadline = loop.time() + wait_seconds
 
-                ready = await wait_for_result(3)
+                initial_wait = min(
+                    2,
+                    max(0, deadline - loop.time()),
+                )
 
-                if not ready:
-                    selectors = (
-                        "button:has-text('Download')",
-                        "a:has-text('Download')",
-                        "button:has-text('Watch')",
-                        "button:has-text('Play')",
-                    )
+                if initial_wait:
+                    await wait_for_result(initial_wait)
 
-                    for selector in selectors:
-                        if has_result():
-                            break
+                next_action_check = loop.time()
 
-                        if loop.time() >= deadline:
-                            break
-
-                        if metadata_statuses and (
-                            metadata_statuses[-1]
-                            in (401, 403, 404, 410, 429)
-                        ):
-                            break
-
-                        try:
-                            element = page.locator(
-                                selector
-                            ).first
-
-                            if not await element.is_visible():
-                                continue
-
-                            if not await element.is_enabled():
-                                continue
-
-                            log.info(
-                                "V13 SHARE PAGE ACTION | "
-                                "selector=%s",
-                                selector,
-                            )
-
-                            await element.click(
-                                timeout=2000,
-                            )
-
-                            remaining = max(
-                                0,
-                                deadline - loop.time(),
-                            )
-
-                            ready = await wait_for_result(
-                                min(2, remaining)
-                            )
-
-                            if ready:
-                                break
-
-                        except PlaywrightError:
-                            continue
+                metadata_reported = False
 
                 while loop.time() < deadline:
                     if has_result():
@@ -1576,21 +3047,122 @@ class DiskwalaResolver:
                         metadata_statuses
                         and metadata_statuses[-1]
                         in (401, 403, 404, 410, 429)
+                    ):
+                        break
+
+                    if (
+                        stats["application_error"]
                         and not pending
                     ):
                         break
 
-                    await asyncio.sleep(0.25)
+                    if (
+                        stats["file_nodes"] > 0
+                        and not stats["url_fields"]
+                        and not metadata_reported
+                    ):
+                        metadata_reported = True
+
+                        log.info(
+                            "V15 METADATA ONLY | "
+                            "Waiting for a separate download response"
+                        )
+
+                    if (
+                        loop.time() >= next_action_check
+                        and len(v15_seen_actions) < 4
+                    ):
+                        clicked = False
+
+                        for current_page in list(context.pages):
+                            if current_page.is_closed():
+                                continue
+
+                            if not v15_allowed_page(current_page):
+                                continue
+
+                            remaining = deadline - loop.time()
+
+                            if remaining <= 0:
+                                break
+
+                            try:
+                                clicked = await v15_click_download(current_page)
+
+                            except TimeoutError:
+                                clicked = False
+
+                            except PlaywrightError:
+                                clicked = False
+
+                            if clicked:
+                                break
+
+                        next_action_check = (
+                            loop.time() + (2.5 if clicked else 1.5)
+                        )
+
+                    await asyncio.sleep(
+                        min(
+                            0.25,
+                            max(0, deadline - loop.time()),
+                        )
+                    )
 
                 if has_result():
                     await asyncio.sleep(0.75)
 
-                # Stop accepting new browser responses before
-                # collecting the final result.
-                page.remove_listener(
-                    "response",
-                    on_response,
+                log.info(
+                    "V16 FINAL SUMMARY | "
+                    "scans=%d clicks=%d failed_clicks=%d "
+                    "download_events=%d download_urls=%d "
+                    "candidates=%d attachments=%d",
+                    v16_scan_count,
+                    v16_successful_clicks,
+                    v16_failed_clicks,
+                    v15_download_events,
+                    len(v16_download_urls),
+                    len(candidates),
+                    len(attachments),
                 )
+
+                log.info(
+                    "V15 BROWSER SUMMARY | "
+                    "pages=%d actions=%d download_events=%d "
+                    "metadata=%d candidates=%d attachments=%d "
+                    "http_rejected=%d",
+                    len(v15_observed_pages),
+                    len(v15_seen_actions),
+                    v15_download_events,
+                    stats["responses"],
+                    len(candidates),
+                    len(attachments),
+                    len(failed_urls),
+                )
+
+                context.remove_listener(
+                    "response",
+                    v15_response_received,
+                )
+
+                context.remove_listener(
+                    "requestfailed",
+                    v15_request_failed,
+                )
+
+                context.remove_listener(
+                    "page",
+                    v15_register_page,
+                )
+
+                for current_page in list(context.pages):
+                    try:
+                        current_page.remove_listener(
+                            "download",
+                            v15_download_received,
+                        )
+                    except PlaywrightError:
+                        pass
 
                 # Wait for in-flight metadata parsing tasks.
                 if pending:
@@ -2035,3 +3607,491 @@ async def refresh_url(item):
         )
 
         return None
+
+
+
+# ============================================================
+# V18 download control detection (merged from download_controls.py)
+# ============================================================
+# DiskwalaV1 - V18 Download Control Detection
+#
+# Dynamic, conservative download control detection.
+# Designed for asynchronous Playwright.
+#
+# Standalone helpers for asynchronous Playwright. Nothing above calls
+# them yet; they are kept here so no code from the old
+# handlers/download_controls.py is lost.
+
+import time
+
+try:
+    from playwright.async_api import Error as PlaywrightError
+except ImportError:  # playwright is imported lazily elsewhere in this file
+    PlaywrightError = Exception
+
+
+CONTROL_SELECTOR = """
+button,
+a[href],
+[role="button"],
+[role="link"],
+input[type="button"],
+input[type="submit"],
+[onclick],
+[tabindex="0"],
+[aria-label],
+[title],
+[data-testid],
+[download]
+"""
+
+
+CONTROL_INSPECT_JS = r"""
+(element) => {
+    const normalize = value => {
+        return String(value || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .toLowerCase();
+    };
+
+    const style = window.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+
+    const visible =
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        Number(style.opacity) !== 0;
+
+    const disabled =
+        element.matches(":disabled") ||
+        element.hasAttribute("disabled") ||
+        element.getAttribute("aria-disabled") === "true" ||
+        element.closest("[inert]") !== null ||
+        style.pointerEvents === "none";
+
+    const text = normalize(
+        element.innerText ||
+        element.value ||
+        ""
+    );
+
+    const aria = normalize(
+        element.getAttribute("aria-label")
+    );
+
+    const title = normalize(
+        element.getAttribute("title")
+    );
+
+    const testId = normalize(
+        element.getAttribute("data-testid")
+    );
+
+    const tag = element.tagName.toLowerCase();
+
+    const role = normalize(
+        element.getAttribute("role")
+    );
+
+    const href = element.href || "";
+
+    const interactive =
+        tag === "button" ||
+        tag === "input" ||
+        (tag === "a" && !!href) ||
+        role === "button" ||
+        role === "link" ||
+        typeof element.onclick === "function" ||
+        (
+            element.tabIndex === 0 &&
+            style.cursor === "pointer"
+        );
+
+    const nestedControls = element.querySelectorAll(
+        'button, a[href], [role="button"], input[type="submit"]'
+    ).length;
+
+    const nestedLabels = Array.from(
+        element.querySelectorAll("span, strong, b, small")
+    )
+        .slice(0, 12)
+        .map(node => normalize(node.innerText))
+        .filter(value => value && value.length <= 80);
+
+    return {
+        tag,
+        role,
+        text: text.slice(0, 250),
+        aria: aria.slice(0, 120),
+        title: title.slice(0, 120),
+        testId: testId.slice(0, 120),
+        href,
+        visible,
+        disabled,
+        interactive,
+        nestedControls,
+        nestedLabels,
+        hasDownload: element.hasAttribute("download")
+    };
+}
+"""
+
+
+BLOCKED_LABEL = re.compile(
+    r"\b("
+    r"app|application|apk|install|android|ios|"
+    r"play\s*store|google\s*play|app\s*store|"
+    r"advertisement|sponsored|premium|upgrade|"
+    r"subscribe|login|sign\s*in|register|"
+    r"extension|software"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+DOWNLOAD_LABEL = re.compile(
+    r"^(?:"
+    r"download|"
+    r"download file|"
+    r"download this file|"
+    r"download the file|"
+    r"download now|"
+    r"download original|"
+    r"download original file|"
+    r"free download|"
+    r"direct download|"
+    r"get file|"
+    r"save file|"
+    r"click here to download|"
+    r"click here to download file|"
+    r"click here to download this file|"
+    r"click to download|"
+    r"click to download file|"
+    r"click to download this file"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+SIZE_PATTERN = re.compile(
+    r"\(?\s*\d+(?:\.\d+)?\s*"
+    r"(?:bytes?|kb|mb|gb|tb|kib|mib|gib|tib)"
+    r"\s*\)?",
+    re.IGNORECASE,
+)
+
+
+def normalize_label(value):
+    value = str(value or "").lower()
+
+    value = SIZE_PATTERN.sub(" ", value)
+
+    value = re.sub(
+        r"[^a-z0-9\s]",
+        " ",
+        value,
+    )
+
+    return " ".join(value.split())
+
+
+def permitted_destination(href, share_url):
+    if not href:
+        return True
+
+    try:
+        parsed = urlsplit(href)
+        original = urlsplit(share_url)
+
+        if parsed.scheme not in ("http", "https"):
+            return False
+
+        if parsed.username or parsed.password:
+            return False
+
+        host = (parsed.hostname or "").lower()
+        source = (original.hostname or "").lower()
+
+        if not host or not source:
+            return False
+
+        return host == source
+
+    except (TypeError, ValueError):
+        return False
+
+
+def classify_control(info, share_url):
+    if not info.get("visible"):
+        return 0, "hidden"
+
+    if info.get("disabled"):
+        return 0, "disabled"
+
+    if not info.get("interactive"):
+        return 0, "not_interactive"
+
+    if info.get("nestedControls", 0):
+        return 0, "parent_container"
+
+    labels = [
+        info.get("text", ""),
+        info.get("aria", ""),
+        info.get("title", ""),
+        info.get("testId", ""),
+        *info.get("nestedLabels", []),
+    ]
+
+    labels = [
+        normalize_label(label)
+        for label in labels
+        if label
+    ]
+
+    combined = " ".join(labels)
+
+    if BLOCKED_LABEL.search(combined):
+        return 0, "application_or_promotion"
+
+    if not permitted_destination(
+        info.get("href", ""),
+        share_url,
+    ):
+        return 0, "external_destination"
+
+    text = normalize_label(info.get("text"))
+
+    if len(text) > 100:
+        return 0, "oversized_label"
+
+    if text and not DOWNLOAD_LABEL.fullmatch(text):
+        return 0, "unknown_visible_label"
+
+    if not any(
+        DOWNLOAD_LABEL.fullmatch(label)
+        for label in labels
+    ):
+        return 0, "unknown_label"
+
+    score = 50
+
+    if info.get("tag") == "button":
+        score += 30
+
+    if info.get("role") == "button":
+        score += 20
+
+    if info.get("hasDownload"):
+        score += 25
+
+    if "file" in text:
+        score += 15
+
+    if text == "download":
+        score += 10
+
+    return score, "accepted"
+
+
+async def find_download_control(page, share_url):
+    locator = page.locator(CONTROL_SELECTOR)
+
+    try:
+        count = min(await locator.count(), 150)
+
+    except PlaywrightError:
+        return None
+
+    matches = []
+    rejected = 0
+    disabled = 0
+    download_like = 0
+
+    for index in range(count):
+        element = locator.nth(index)
+
+        try:
+            info = await element.evaluate(
+                CONTROL_INSPECT_JS,
+                timeout=1200,
+            )
+
+        except PlaywrightError:
+            continue
+
+        raw_labels = " ".join([
+            info.get("text", ""),
+            info.get("aria", ""),
+            info.get("title", ""),
+            info.get("testId", ""),
+            *info.get("nestedLabels", []),
+        ]).lower()
+
+        if not any(
+            word in raw_labels
+            for word in (
+                "download",
+                "get file",
+                "save file",
+            )
+        ):
+            continue
+
+        download_like += 1
+
+        score, reason = classify_control(
+            info,
+            share_url,
+        )
+
+        if reason == "disabled":
+            disabled += 1
+
+        elif score == 0:
+            rejected += 1
+
+        log.info(
+            "V18 CONTROL | tag=%s "
+            "interactive=%s status=%s "
+            "reason=%s score=%d",
+            info.get("tag"),
+            info.get("interactive"),
+            "accepted" if score else "rejected",
+            reason,
+            score,
+        )
+
+        if score > 0:
+            matches.append(
+                (score, element)
+            )
+
+    log.info(
+        "V18 MATCH SUMMARY | "
+        "scanned=%d download_like=%d "
+        "accepted=%d disabled=%d rejected=%d",
+        count,
+        download_like,
+        len(matches),
+        disabled,
+        rejected,
+    )
+
+    if not matches:
+        return None
+
+    matches.sort(
+        key=lambda item: item[0],
+        reverse=True,
+    )
+
+    return matches[0][1]
+
+
+async def click_download_control(
+    page,
+    share_url,
+    timeout=30,
+    has_result=None,
+):
+    deadline = time.monotonic() + timeout
+    scans = 0
+
+    while time.monotonic() < deadline:
+        if page.is_closed():
+            return False
+
+        if has_result and has_result():
+            return False
+
+        scans += 1
+
+        try:
+            remaining = deadline - time.monotonic()
+
+            if remaining <= 0:
+                break
+
+            control = await asyncio.wait_for(
+                find_download_control(
+                    page,
+                    share_url,
+                ),
+                timeout=remaining,
+            )
+
+            if control is None:
+                await asyncio.sleep(1)
+                continue
+
+            if has_result and has_result():
+                return False
+
+            if not await control.is_visible():
+                await asyncio.sleep(0.5)
+                continue
+
+            if not await control.is_enabled():
+                await asyncio.sleep(0.5)
+                continue
+
+            # Validate again after possible DOM updates.
+            info = await control.evaluate(
+                CONTROL_INSPECT_JS,
+                timeout=1500,
+            )
+
+            score, reason = classify_control(
+                info,
+                share_url,
+            )
+
+            if score <= 0:
+                log.info(
+                    "V18 REVALIDATION REJECTED | reason=%s",
+                    reason,
+                )
+                await asyncio.sleep(0.5)
+                continue
+
+            log.info(
+                "V18 DOWNLOAD CONTROL FOUND | "
+                "tag=%s score=%d",
+                info.get("tag"),
+                score,
+            )
+
+            await control.click(
+                timeout=3000,
+            )
+
+            log.info(
+                "V18 DOWNLOAD CLICK SUCCESS | scans=%d",
+                scans,
+            )
+
+            return True
+
+        except asyncio.CancelledError:
+            raise
+
+        except asyncio.TimeoutError:
+            break
+
+        except PlaywrightError as exc:
+            log.warning(
+                "V18 CLICK ERROR | type=%s",
+                type(exc).__name__,
+            )
+
+            await asyncio.sleep(0.75)
+
+    log.warning(
+        "V18 NO VERIFIED DOWNLOAD CONTROL | scans=%d",
+        scans,
+    )
+
+    return False
