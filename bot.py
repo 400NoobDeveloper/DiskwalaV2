@@ -24,6 +24,8 @@ Features:
 
 import asyncio
 import hashlib
+import importlib.abc
+import importlib.util
 import json
 import logging
 import math
@@ -32,9 +34,65 @@ import shutil
 import signal
 import sys
 import time
+import types
 
 from pathlib import Path
 from urllib.parse import urlsplit
+
+
+# ============================================================
+# Module layout: core.* -> platform/*.py
+# ============================================================
+# The project code imports these modules as core.config,
+# core.client and core.dbmain, and the files live in platform/:
+#
+#   core.config  -> platform/variables.py
+#   core.client  -> platform/telegram.py
+#   core.dbmain  -> platform/database.py
+#
+# platform/ must not be turned into a package and imported as
+# "platform.*": a platform package next to bot.py would shadow the
+# Python standard library "platform" module, which Pyrogram, aiohttp
+# and Playwright all use. So the core.* names are mapped to the files
+# here. Modules are still loaded lazily on their first import, in the
+# same order as before, and no file or folder has to be renamed.
+
+_CORE_FILES = {
+    "core.config": "variables.py",
+    "core.client": "telegram.py",
+    "core.dbmain": "database.py",
+}
+
+_PLATFORM_DIR = Path(__file__).resolve().parent / "platform"
+
+
+class _CoreFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        filename = _CORE_FILES.get(fullname)
+
+        if filename is None:
+            return None
+
+        return importlib.util.spec_from_file_location(
+            fullname,
+            _PLATFORM_DIR / filename,
+        )
+
+
+def _install_core_alias():
+    package = types.ModuleType("core")
+    package.__path__ = []
+
+    sys.modules["core"] = package
+
+    if not any(
+        isinstance(finder, _CoreFinder)
+        for finder in sys.meta_path
+    ):
+        sys.meta_path.insert(0, _CoreFinder())
+
+
+_install_core_alias()
 
 
 # ============================================================

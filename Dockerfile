@@ -251,7 +251,9 @@ RUN set -eu; \
     for file in \
         /app/bot.py \
         /app/requirements.txt \
-        /app/core/client.py \
+        /app/platform/variables.py \
+        /app/platform/database.py \
+        /app/platform/telegram.py \
         /app/handlers/resolver.py \
         /app/handlers/diskwala.py \
         /app/handlers/terabox.py \
@@ -272,7 +274,7 @@ RUN set -eu; \
 
 RUN python -m compileall -q \
     /app/bot.py \
-    /app/core \
+    /app/platform \
     /app/handlers
 
 # ============================================================
@@ -505,7 +507,7 @@ PYTHON
 
 RUN python -m compileall -q -f \
     /app/bot.py \
-    /app/core \
+    /app/platform \
     /app/handlers
 
 # ============================================================
