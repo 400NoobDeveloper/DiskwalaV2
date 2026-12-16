@@ -12,10 +12,11 @@ Collections:
     settings
         Bot-wide configuration managed through /bsetting.
 
-Default download speed:
-    Max = 16 connections.
+User settings (/usettings):
+    video_as_document   False = send videos as videos, True = as files.
+    thumbnail           Telegram file_id of the user's custom thumbnail.
 
-Previously saved user preferences take priority over defaults.
+Download speed is no longer a user setting (fixed at Max in the uploader).
 """
 
 import time
@@ -29,16 +30,12 @@ DB_NAME = "teradiskbot"
 
 
 USER_DEFAULTS = {
-    "speed_mode": "max",
     "video_as_document": False,
-    "thumb_quality": "normal",
 }
 
 
 USER_ALLOWED = {
-    "speed_mode": ("normal", "fast", "max"),
     "video_as_document": (True, False),
-    "thumb_quality": ("normal", "hd", "4k"),
 }
 
 
@@ -174,10 +171,8 @@ async def get_user_settings(user_id):
     """
     Merge saved preferences with the current defaults.
 
-    Users without a saved speed preference receive Max.
-
-    A previously saved Normal, Fast or Max preference is
-    preserved without changing the MongoDB document.
+    Old speed_mode and thumb_quality values stay in MongoDB
+    but are ignored.
     """
 
     doc = await get_user(user_id)
@@ -234,6 +229,63 @@ async def set_user_setting(user_id, key, value):
             },
             "$set": {
                 "settings." + key: value,
+            },
+        },
+        upsert=True,
+    )
+
+
+async def get_thumbnail(user_id):
+    """
+    Return the Telegram file_id of the user's custom thumbnail,
+    or None when no thumbnail is set.
+    """
+
+    doc = await get_user(user_id)
+
+    if not isinstance(doc, dict):
+        return None
+
+    saved = doc.get("settings")
+
+    if not isinstance(saved, dict):
+        return None
+
+    value = saved.get("thumbnail")
+
+    if isinstance(value, str) and value:
+        return value
+
+    return None
+
+
+async def set_thumbnail(user_id, file_id):
+    """
+    Save the Telegram file_id of the user's custom thumbnail.
+    """
+
+    file_id = str(file_id or "").strip()
+
+    if not file_id:
+        raise ValueError(
+            "Invalid thumbnail file_id"
+        )
+
+    db = _need_db()
+
+    user_id = int(user_id)
+
+    await db.users.update_one(
+        {
+            "user_id": user_id,
+        },
+        {
+            "$setOnInsert": {
+                "user_id": user_id,
+                "joined": int(time.time()),
+            },
+            "$set": {
+                "settings.thumbnail": file_id,
             },
         },
         upsert=True,
