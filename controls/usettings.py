@@ -12,7 +12,7 @@ Panel flow
     VIDEO / FILES       Every tap switches between the two.
                         VIDEO: videos are sent as playable videos.
                         FILES: videos are sent as files (documents).
-    BACK                Main panel -> /start help page.
+    BACK                Main panel -> /start message.
 
 Storage
 -------
@@ -235,12 +235,12 @@ async def _answer(
         )
 
 
-async def _edit(message, text, markup):
+async def _edit(message, text, markup, parse_mode=PM):
     try:
         await message.edit_text(
             text,
             reply_markup=markup,
-            parse_mode=PM,
+            parse_mode=parse_mode,
             disable_web_page_preview=True,
         )
 
@@ -387,8 +387,9 @@ async def usettings_cb(bot, query):
             )
 
         elif action == "back":
-            text, markup = callback.help_page(
-                "main"
+            text, markup = callback.start_page(
+                user,
+                bot,
             )
 
             await _answer(query)
@@ -397,6 +398,7 @@ async def usettings_cb(bot, query):
                 message,
                 text,
                 markup,
+                callback.START_PARSE,
             )
 
         elif action == "thumbs":
