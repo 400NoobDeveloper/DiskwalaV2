@@ -1,22 +1,20 @@
 """
 handlers/download.py
 
-Asynchronous HTTP download engine.
+DiskwalaV2 asynchronous download engine.
 
 Features:
-    - Shared aiohttp connection pool.
-    - Normal, Fast and Max speed modes.
-    - Parallel HTTP Range requests.
-    - Adaptive connection reduction.
-    - Bounded HTTP retries.
-    - Resolver-based signed URL refresh.
-    - Safe partial-range recovery.
-    - Public-network-only HTTP requests.
-    - Cross-origin credential protection.
-    - Non-blocking progress reporting.
-    - Disk-space checks.
+    - Shared HTTP connection pool.
+    - Normal, Fast and Max download modes.
+    - Automatic single-stream fallback.
+    - Parallel range downloads.
+    - Safe interrupted download recovery.
+    - Resolver-based URL refresh.
+    - Disk-space verification.
+    - File integrity verification.
+    - Progress callbacks.
     - Cancellation and cleanup.
-    - Downloaded-file verification.
+    - Sanitized diagnostic logging.
 """
 
 import asyncio
@@ -43,7 +41,7 @@ from handlers import toolkits
 
 log = logging.getLogger("download")
 
-VERSION = "7.0"
+VERSION = "7.1"
 
 MIB = 1024 * 1024
 
@@ -58,14 +56,14 @@ MAX_CONNECTIONS = 16
 POOL_LIMIT = 64
 POOL_PER_HOST = 48
 
-BLOCK_SIZE = MIB
-WRITE_BUFFER = 4 * MIB
+BLOCK_SIZE = 512 * 1024
+WRITE_BUFFER = 1024 * 1024
 
 MIN_SPLIT_SIZE = 8 * MIB
 MIN_SEGMENT_SIZE = 512 * 1024
 MAX_SEGMENT_SIZE = 32 * MIB
 
-DISK_CHECK_EVERY = 32 * MIB
+DISK_CHECK_EVERY = 16 * MIB
 
 MAX_RETRIES = 5
 MAX_REFRESH_ATTEMPTS = 3
@@ -73,8 +71,9 @@ MAX_REDIRECTS = 8
 
 CONNECT_TIMEOUT = 30
 READ_TIMEOUT = 90
+REFRESH_TIMEOUT = 180
 
-PROGRESS_INTERVAL = 0.25
+PROGRESS_INTERVAL = 0.30
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) "
@@ -119,9 +118,9 @@ HTML_TYPES = {
 }
 
 SAFE_REDIRECT_HEADERS = {
-    "user-agent",
     "accept",
     "accept-encoding",
+    "user-agent",
     "range",
     "if-range",
 }
@@ -139,52 +138,191 @@ _SESSION_LOOP = None
 _SESSION_RESOLVER = None
 
 
+# ============================================================
+# Exceptions
+# ============================================================
+
+
 class DownloadError(Exception):
-    """A download failed without exposing sensitive details."""
+    """A safe, user-facing download error."""
 
 
 class LinkExpired(DownloadError):
-    """A temporary download URL is unavailable."""
+    """The temporary download URL is unavailable."""
 
 
 class NotAFile(DownloadError):
-    """The response appears to be a page rather than a file."""
-
-
-class _NoRange(Exception):
-    """The server does not support the requested byte range."""
+    """The server returned a page or error instead of a file."""
 
 
 class _Changed(DownloadError):
-    """The source file changed during the transfer."""
+    """The remote file identity changed."""
+
+
+class _NoRange(Exception):
+    """The server does not support the requested range."""
+
+    def __init__(self, status=0):
+        self.status = int(status or 0)
+        super().__init__("Byte range unavailable.")
+
+
+class _ReduceHeaders(Exception):
+    """The server rejected oversized request headers."""
+
+    status = 431
 
 
 class _Retry(Exception):
-    """A temporary HTTP or network failure."""
+    """A temporary transfer failure."""
 
     def __init__(self, status=0, delay=None):
         self.status = int(status or 0)
         self.delay = delay
-        super().__init__("Temporary download failure.")
+        super().__init__("Temporary transfer failure.")
 
 
 class _Refresh(Exception):
-    """The resolver must obtain a fresh direct URL."""
+    """A new temporary download URL is required."""
 
     def __init__(self, status=0):
         self.status = int(status or 0)
-        super().__init__("The download URL requires refreshing.")
+        super().__init__("Download URL refresh required.")
 
 
-class _ReduceHeaders(Exception):
-    """The server rejected the request header size."""
+NETWORK_ERRORS = (
+    aiohttp.ClientError,
+    asyncio.TimeoutError,
+    asyncio.IncompleteReadError,
+)
+
+RECOVERABLE_ERRORS = (
+    _Retry,
+    _Refresh,
+    _NoRange,
+    _ReduceHeaders,
+    NotAFile,
+) + NETWORK_ERRORS
+
+
+# ============================================================
+# General utilities
+# ============================================================
 
 
 def _safe_int(value, default=0):
     try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError, OverflowError):
+        if value is None:
+            return default
+
+        return max(0, int(value))
+
+    except (ValueError, TypeError, OverflowError):
         return default
+
+
+def _connection_count(value):
+    if isinstance(value, str):
+        mode = value.strip().lower()
+
+        if mode in SPEED_CONNECTIONS:
+            return SPEED_CONNECTIONS[mode]
+
+    return max(
+        1,
+        min(MAX_CONNECTIONS, _safe_int(value, 1)),
+    )
+
+
+def _source_name(item):
+    source = str(item.get("source") or "").lower()
+
+    if source in {"diskwala", "terabox", "direct"}:
+        return source
+
+    return "unknown"
+
+
+def _check_disk(needed=0):
+    required = _safe_int(needed)
+
+    if not toolkits.disk_fits(required):
+        raise DownloadError(
+            "The server does not have enough free disk space."
+        )
+
+
+def _delay(attempt, supplied=None):
+    if supplied is not None:
+        if supplied > 300:
+            raise DownloadError(
+                "The file server requested a long rate-limit delay. "
+                "Please try again later."
+            )
+
+        return max(1.0, float(supplied))
+
+    return min(
+        20.0,
+        float(2 ** max(0, attempt - 1)),
+    )
+
+
+def _retry_after(headers):
+    value = str(
+        headers.get("Retry-After") or ""
+    ).strip()
+
+    if not value:
+        return None
+
+    try:
+        return max(1, int(value))
+
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+
+            return max(
+                1,
+                int(date.timestamp() - time.time()),
+            )
+
+        except (
+            ValueError,
+            TypeError,
+            OverflowError,
+            OSError,
+        ):
+            return None
+
+
+def _strong_etag(headers):
+    value = str(
+        headers.get("ETag") or ""
+    ).strip()
+
+    if len(value) < 2:
+        return None
+
+    if not (
+        value.startswith('"')
+        and value.endswith('"')
+    ):
+        return None
+
+    if any(
+        ord(char) < 32 or ord(char) == 127
+        for char in value
+    ):
+        return None
+
+    return value
+
+
+# ============================================================
+# Network destination validation
+# ============================================================
 
 
 def _ip_is_public(value):
@@ -200,14 +338,12 @@ def _ip_is_public(value):
             if address.ipv4_mapped:
                 address = address.ipv4_mapped
 
-            elif address.sixtofour is not None:
-                return False
-
-            elif address.teredo is not None:
-                return False
-
-            elif address in ipaddress.ip_network(
-                "64:ff9b::/96"
+            elif (
+                address.sixtofour is not None
+                or address.teredo is not None
+                or address in ipaddress.ip_network(
+                    "64:ff9b::/96"
+                )
             ):
                 return False
 
@@ -221,17 +357,12 @@ def _ip_is_public(value):
             and not address.is_unspecified
         )
 
-    except (TypeError, ValueError):
+    except (ValueError, TypeError):
         return False
 
 
 class _PublicResolver(aiohttp.abc.AbstractResolver):
-    """
-    Resolve DNS at connection time and only return public addresses.
-
-    This prevents a hostname from resolving to a local or restricted
-    destination after the initial URL validation.
-    """
+    """Only allow DNS results pointing to public addresses."""
 
     def __init__(self):
         self._resolver = aiohttp.ThreadedResolver()
@@ -267,34 +398,17 @@ class _PublicResolver(aiohttp.abc.AbstractResolver):
 
 
 def _check_url(url):
-    """
-    Validate a URL before sending a request.
-
-    Hostnames are additionally checked by _PublicResolver when
-    aiohttp establishes the actual network connection.
-    """
-
-    if not isinstance(url, str):
+    if not isinstance(url, str) or not url:
         raise DownloadError(
             "The download URL is missing."
         )
 
-    if not url or url != url.strip():
+    if url != url.strip() or len(url) > 65536:
         raise DownloadError(
             "The download URL is invalid."
         )
 
-    if len(url) > 65536:
-        raise DownloadError(
-            "The download URL is too long."
-        )
-
-    if "\\" in url:
-        raise DownloadError(
-            "The download URL is invalid."
-        )
-
-    if any(
+    if "\\" in url or any(
         ord(char) < 32 or ord(char) == 127
         for char in url
     ):
@@ -305,12 +419,9 @@ def _check_url(url):
     try:
         parsed = urlsplit(url)
 
-        if parsed.scheme.lower() not in {
-            "http",
-            "https",
-        }:
+        if parsed.scheme.lower() not in {"http", "https"}:
             raise DownloadError(
-                "Only HTTP and HTTPS downloads are supported."
+                "Only HTTP and HTTPS URLs are supported."
             )
 
         if (
@@ -323,12 +434,7 @@ def _check_url(url):
 
         host = parsed.hostname
 
-        if not host:
-            raise DownloadError(
-                "The download server is missing."
-            )
-
-        if "%" in host:
+        if not host or "%" in host:
             raise DownloadError(
                 "The download server address is invalid."
             )
@@ -365,11 +471,7 @@ def _check_url(url):
             try:
                 socket.inet_aton(host)
 
-            except (
-                OSError,
-                ValueError,
-                UnicodeError,
-            ):
+            except (OSError, ValueError, UnicodeError):
                 return
 
             raise DownloadError(
@@ -384,11 +486,7 @@ def _check_url(url):
     except DownloadError:
         raise
 
-    except (
-        ValueError,
-        TypeError,
-        UnicodeError,
-    ):
+    except (ValueError, TypeError, UnicodeError):
         raise DownloadError(
             "The download URL is invalid."
         ) from None
@@ -397,23 +495,21 @@ def _check_url(url):
 def _origin(url):
     parsed = urlsplit(str(url))
 
+    scheme = parsed.scheme.lower()
+
     return (
-        parsed.scheme.lower(),
+        scheme,
         (parsed.hostname or "").lower().rstrip("."),
-        parsed.port
-        or (
-            443
-            if parsed.scheme.lower() == "https"
-            else 80
-        ),
+        parsed.port or (443 if scheme == "https" else 80),
     )
 
 
-def _get_session():
-    """
-    Return the shared download session for the running event loop.
-    """
+# ============================================================
+# Shared HTTP session
+# ============================================================
 
+
+def _get_session():
     global _SESSION
     global _SESSION_LOOP
     global _SESSION_RESOLVER
@@ -423,7 +519,7 @@ def _get_session():
     if _SESSION is not None and not _SESSION.closed:
         if _SESSION_LOOP is not loop:
             raise RuntimeError(
-                "The download session belongs to another event loop."
+                "Download session belongs to another event loop."
             )
 
         return _SESSION
@@ -452,8 +548,8 @@ def _get_session():
         connector=connector,
         timeout=timeout,
         cookie_jar=aiohttp.DummyCookieJar(),
-        trust_env=False,
         auto_decompress=False,
+        trust_env=False,
         raise_for_status=False,
         read_bufsize=256 * 1024,
         headers={
@@ -465,21 +561,18 @@ def _get_session():
 
     _SESSION_LOOP = loop
 
+    log.info(
+        "Download engine initialized | version=%s pool=%d",
+        VERSION,
+        POOL_LIMIT,
+    )
+
     return _SESSION
 
 
 @asynccontextmanager
 async def _session(limit=None):
-    """
-    Compatibility context manager.
-
-    The shared session is closed by close_session(), not at the
-    end of an individual file download.
-    """
-
-    session = _get_session()
-
-    yield session
+    yield _get_session()
 
 
 async def close_session():
@@ -501,6 +594,13 @@ async def close_session():
     finally:
         if resolver is not None:
             await resolver.close()
+
+    log.info("Download session closed.")
+
+
+# ============================================================
+# Request headers
+# ============================================================
 
 
 def _clean_headers(headers=None):
@@ -532,10 +632,7 @@ def _clean_headers(headers=None):
 
         value = str(value).strip()
 
-        if not value:
-            continue
-
-        if len(value) > 16384:
+        if not value or len(value) > 16384:
             continue
 
         if any(
@@ -557,24 +654,25 @@ def _clean_headers(headers=None):
 
 
 def _item_headers(item, reduced=False):
-    headers = _clean_headers(
-        item.get("headers") or {}
-    )
-
     url = item.get("url")
 
     _check_url(url)
 
+    headers = _clean_headers(
+        item.get("headers") or {}
+    )
+
     parsed = urlsplit(url)
 
-    source = str(
-        item.get("source") or ""
-    ).lower()
+    source = _source_name(item)
 
     cookie = headers.get("Cookie")
 
     if cookie:
-        if parsed.scheme.lower() != "https":
+        if (
+            parsed.scheme.lower() != "https"
+            or parsed.port not in (None, 443)
+        ):
             headers.pop("Cookie", None)
 
         elif source == "terabox":
@@ -587,29 +685,35 @@ def _item_headers(item, reduced=False):
             if not terabox._cookie_allowed(host):
                 headers.pop("Cookie", None)
 
-            elif parsed.port not in (None, 443):
-                headers.pop("Cookie", None)
-
         elif source == "diskwala":
-            parts = []
+            # Keep credentials scoped to their originating host.
+            origin = (
+                headers.get("Origin")
+                or headers.get("Referer")
+            )
 
-            for entry in cookie.split(";"):
-                entry = entry.strip()
-
-                if not entry or "=" not in entry:
-                    continue
-
-                name = entry.split("=", 1)[0].strip()
-
-                if name.lower() == "ndus":
-                    continue
-
-                parts.append(entry)
-
-            if parts:
-                headers["Cookie"] = "; ".join(parts)
-            else:
+            if not origin or _origin(origin) != _origin(url):
                 headers.pop("Cookie", None)
+
+            else:
+                entries = []
+
+                for part in cookie.split(";"):
+                    part = part.strip()
+
+                    if "=" not in part:
+                        continue
+
+                    key = part.split("=", 1)[0].strip()
+
+                    if key.lower() != "ndus":
+                        entries.append(part)
+
+                if entries:
+                    headers["Cookie"] = "; ".join(entries)
+
+                else:
+                    headers.pop("Cookie", None)
 
         else:
             headers.pop("Cookie", None)
@@ -626,10 +730,15 @@ def _item_headers(item, reduced=False):
 
 def _redirect_headers(headers):
     return {
-        key: value
-        for key, value in headers.items()
-        if key.lower() in SAFE_REDIRECT_HEADERS
+        name: value
+        for name, value in headers.items()
+        if name.lower() in SAFE_REDIRECT_HEADERS
     }
+
+
+# ============================================================
+# HTTP requests and redirects
+# ============================================================
 
 
 @asynccontextmanager
@@ -640,17 +749,11 @@ async def _Open(
     headers=None,
     max_redirects=MAX_REDIRECTS,
 ):
-    """
-    Follow redirects manually.
-
-    Never forward cookies or identifying request headers when a
-    redirect crosses an origin boundary.
-    """
-
     current = str(url)
+
     request_headers = dict(headers or {})
 
-    for index in range(max_redirects + 1):
+    for redirect_count in range(max_redirects + 1):
         _check_url(current)
 
         async with session.request(
@@ -663,18 +766,16 @@ async def _Open(
                 yield response
                 return
 
-            location = response.headers.get(
-                "Location"
-            )
+            location = response.headers.get("Location")
 
             if not location:
                 raise DownloadError(
-                    "The download server returned an invalid redirect."
+                    "The file server returned an invalid redirect."
                 )
 
-            if index >= max_redirects:
+            if redirect_count >= max_redirects:
                 raise DownloadError(
-                    "The download server redirected too many times."
+                    "The file server redirected too many times."
                 )
 
             try:
@@ -685,27 +786,23 @@ async def _Open(
 
                 _check_url(target)
 
-                old_origin = _origin(current)
-                new_origin = _origin(target)
+                previous = _origin(current)
+                following = _origin(target)
 
-            except (
-                TypeError,
-                ValueError,
-                UnicodeError,
-            ):
+            except (ValueError, TypeError, UnicodeError):
                 raise DownloadError(
-                    "The download redirect is invalid."
+                    "The file server returned an invalid redirect."
                 ) from None
 
             if (
-                old_origin[0] == "https"
-                and new_origin[0] != "https"
+                previous[0] == "https"
+                and following[0] != "https"
             ):
                 raise DownloadError(
                     "An insecure download redirect was blocked."
                 )
 
-            if old_origin != new_origin:
+            if previous != following:
                 request_headers = _redirect_headers(
                     request_headers
                 )
@@ -713,38 +810,13 @@ async def _Open(
             current = target
 
     raise DownloadError(
-        "The download server returned too many redirects."
+        "The download server redirected too many times."
     )
 
 
-def _retry_after(headers):
-    value = str(
-        headers.get("Retry-After") or ""
-    ).strip()
-
-    if not value:
-        return None
-
-    try:
-        seconds = int(value)
-
-    except ValueError:
-        try:
-            date = parsedate_to_datetime(value)
-
-            seconds = int(
-                date.timestamp() - time.time()
-            )
-
-        except (
-            ValueError,
-            TypeError,
-            OverflowError,
-            OSError,
-        ):
-            return None
-
-    return max(1, seconds)
+# ============================================================
+# HTTP response validation
+# ============================================================
 
 
 def _check_status(response, ranged=False):
@@ -753,8 +825,26 @@ def _check_status(response, ranged=False):
     if status in (200, 206):
         return
 
+    # A failed range request does not necessarily mean
+    # an ordinary download will fail.
+    if ranged and status in {
+        400,
+        403,
+        405,
+        416,
+        501,
+    }:
+        log.warning(
+            "Range request rejected | HTTP=%d",
+            status,
+        )
+
+        raise _NoRange(status)
+
     if status == 416:
-        raise _NoRange()
+        raise DownloadError(
+            "The file server returned an invalid byte range."
+        )
 
     if status == 431:
         raise _ReduceHeaders()
@@ -767,12 +857,9 @@ def _check_status(response, ranged=False):
 
     if status in RETRY_STATUSES:
         raise _Retry(
-            status,
-            _retry_after(response.headers),
+            status=status,
+            delay=_retry_after(response.headers),
         )
-
-    if status in (405, 501) and ranged:
-        raise _NoRange()
 
     if status == 451:
         raise DownloadError(
@@ -780,19 +867,19 @@ def _check_status(response, ranged=False):
         )
 
     raise DownloadError(
-        f"The download server returned HTTP {status}."
+        f"The file server returned HTTP {status}."
     )
 
 
 def _check_content(response, item=None):
-    content_type = response.headers.get(
-        "Content-Type",
-        "",
+    item = item or {}
+
+    content_type = str(
+        response.headers.get("Content-Type", "")
     ).split(";", 1)[0].strip().lower()
 
-    encoding = response.headers.get(
-        "Content-Encoding",
-        "",
+    encoding = str(
+        response.headers.get("Content-Encoding", "")
     ).strip().lower()
 
     if encoding not in ("", "identity"):
@@ -800,20 +887,17 @@ def _check_content(response, item=None):
             "The server returned an unsupported encoded response."
         )
 
-    disposition = response.headers.get(
-        "Content-Disposition",
-        "",
+    disposition = str(
+        response.headers.get("Content-Disposition", "")
     ).lower()
 
-    attached = "attachment" in disposition
+    attachment = "attachment" in disposition
 
-    name = str(
-        (item or {}).get("name") or ""
-    ).lower()
+    name = str(item.get("name") or "").lower()
 
     expected_type = str(
-        (item or {}).get("content_type") or ""
-    ).split(";", 1)[0].lower()
+        item.get("content_type") or ""
+    ).split(";", 1)[0].strip().lower()
 
     if content_type in HTML_TYPES:
         expected_html = (
@@ -821,9 +905,9 @@ def _check_content(response, item=None):
             or expected_type in HTML_TYPES
         )
 
-        if not attached and not expected_html:
+        if not attachment and not expected_html:
             raise NotAFile(
-                "The download server returned a web page."
+                "The file server returned a web page."
             )
 
     if content_type in {
@@ -835,37 +919,17 @@ def _check_content(response, item=None):
             or expected_type == "application/json"
         )
 
-        if not attached and not expected_json:
+        if not attachment and not expected_json:
             raise NotAFile(
-                "The server returned an error response."
+                "The file server returned an error response."
             )
 
     return content_type
 
 
-def _strong_etag(headers):
-    value = str(
-        headers.get("ETag") or ""
-    ).strip()
-
-    if (
-        len(value) >= 2
-        and value.startswith('"')
-        and value.endswith('"')
-        and not any(
-            ord(char) < 32 or ord(char) == 127
-            for char in value
-        )
-    ):
-        return value
-
-    return None
-
-
 def _content_range(response):
-    value = response.headers.get(
-        "Content-Range",
-        "",
+    value = str(
+        response.headers.get("Content-Range", "")
     ).strip()
 
     match = re.fullmatch(
@@ -875,13 +939,13 @@ def _content_range(response):
     )
 
     if not match:
-        raise _NoRange()
+        raise _NoRange(response.status)
 
-    start, end, total = (
-        int(match.group(1)),
-        int(match.group(2)),
-        int(match.group(3)),
-    )
+    try:
+        start, end, total = map(int, match.groups())
+
+    except (ValueError, OverflowError):
+        raise _NoRange(response.status) from None
 
     if (
         total <= 0
@@ -889,15 +953,12 @@ def _content_range(response):
         or end < start
         or end >= total
     ):
-        raise _NoRange()
+        raise _NoRange(response.status)
 
     length = response.content_length
 
-    if (
-        length is not None
-        and length != end - start + 1
-    ):
-        raise _NoRange()
+    if length is not None and length != end - start + 1:
+        raise _NoRange(response.status)
 
     return start, end, total
 
@@ -922,33 +983,24 @@ def filename_from_headers(
 
             name = message.get_filename()
 
-        except (
-            TypeError,
-            ValueError,
-            UnicodeError,
-        ):
+        except (ValueError, TypeError, UnicodeError):
             name = None
 
     if not name:
         try:
-            name = unquote(
+            path = unquote(
                 urlsplit(str(url)).path
-            ).rsplit("/", 1)[-1]
+            )
 
-        except (
-            TypeError,
-            ValueError,
-            UnicodeError,
-        ):
+            name = path.rsplit("/", 1)[-1]
+
+        except (ValueError, TypeError, UnicodeError):
             name = None
 
     if not name:
-        extension = (
-            mimetypes.guess_extension(
-                content_type or ""
-            )
-            or ""
-        )
+        extension = mimetypes.guess_extension(
+            content_type or ""
+        ) or ""
 
         name = "file" + extension
 
@@ -958,53 +1010,19 @@ def filename_from_headers(
     )
 
 
-def _check_disk(needed=0):
-    required = max(
-        0,
-        _safe_int(needed),
-    )
-
-    if not toolkits.disk_fits(required):
-        raise DownloadError(
-            "The server does not have enough free disk space."
-        )
-
-
-def _delay(attempt, supplied=None):
-    if supplied is not None:
-        if supplied > 300:
-            raise DownloadError(
-                "The server rate limit is too long. "
-                "Please try again later."
-            )
-
-        return max(
-            1.0,
-            float(supplied),
-        )
-
-    return min(
-        20.0,
-        float(2 ** max(0, attempt - 1)),
-    )
+# ============================================================
+# Progress management
+# ============================================================
 
 
 class _Progress:
-    """
-    Aggregate committed byte counts from all workers.
-
-    Progress callbacks run separately from transfer workers.
-    """
-
-    def __init__(self, callback, total=0):
+    def __init__(self, callback=None, total=0):
         self.callback = callback
-
-        self.done = 0
         self.total = _safe_int(total)
+        self.done = 0
 
         self._task = None
         self._closed = False
-        self._dirty = False
         self._last = None
 
     def start(self):
@@ -1019,32 +1037,25 @@ class _Progress:
         if value:
             self.total = value
 
-        self._dirty = True
-
     def add(self, count):
         count = _safe_int(count)
 
-        self.done += count
-
-        if self.total and self.done > self.total:
+        if self.total and self.done + count > self.total:
             raise DownloadError(
-                "The downloaded byte count exceeds the file size."
+                "Downloaded data exceeds the expected file size."
             )
 
-        self._dirty = True
+        self.done += count
 
     def reset(self):
         self.done = 0
-        self._dirty = True
+        self._last = None
 
     async def _emit(self):
         if self.callback is None:
             return
 
-        snapshot = (
-            self.done,
-            self.total,
-        )
+        snapshot = (self.done, self.total)
 
         if snapshot == self._last:
             return
@@ -1052,33 +1063,34 @@ class _Progress:
         self._last = snapshot
 
         try:
-            result = self.callback(
-                snapshot[0],
-                snapshot[1],
-            )
+            result = self.callback(*snapshot)
 
             if inspect.isawaitable(result):
-                await result
+                await asyncio.wait_for(
+                    result,
+                    timeout=10,
+                )
 
         except asyncio.CancelledError:
             raise
 
         except Exception as exc:
             log.debug(
-                "Progress callback unavailable: %s",
+                "Progress callback failed | error=%s",
                 type(exc).__name__,
             )
 
     async def _run(self):
-        while not self._closed:
-            if self._dirty:
-                self._dirty = False
-
+        try:
+            while not self._closed:
                 await self._emit()
 
-            await asyncio.sleep(
-                PROGRESS_INTERVAL
-            )
+                await asyncio.sleep(
+                    PROGRESS_INTERVAL
+                )
+
+        except asyncio.CancelledError:
+            raise
 
     async def close(self, final=False):
         self._closed = True
@@ -1093,15 +1105,57 @@ class _Progress:
 
             self._task = None
 
-        if final and self.callback is not None:
-            try:
-                await asyncio.wait_for(
-                    self._emit(),
-                    timeout=0.5,
-                )
+        if final:
+            self._last = None
+            await self._emit()
 
-            except asyncio.TimeoutError:
-                pass
+
+# ============================================================
+# Disk operations
+# ============================================================
+
+
+async def _disk_operation(function, *args):
+    """
+    Execute blocking disk work without blocking the event loop.
+
+    Wait for active writes before allowing cancellation to
+    close the corresponding file handle.
+    """
+
+    loop = asyncio.get_running_loop()
+
+    future = loop.run_in_executor(
+        None,
+        function,
+        *args,
+    )
+
+    try:
+        return await asyncio.shield(future)
+
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(future)
+
+        except Exception:
+            pass
+
+        raise
+
+
+def _prepare_destination(dest, size=0):
+    with open(dest, "wb") as handle:
+        if size > 0:
+            handle.truncate(size)
+
+
+def _write_at(handle, position, data):
+    handle.seek(position)
+
+    written = handle.write(data)
+
+    return written
 
 
 @dataclass
@@ -1123,124 +1177,45 @@ class _Segment:
 
 
 def _segments(size, connections):
-    if size <= 0:
-        return []
+    connections = _connection_count(connections)
 
-    desired = max(
-        1,
-        connections * 2,
-    )
+    segment_size = (
+        size + connections - 1
+    ) // connections
 
-    block = (
-        size + desired - 1
-    ) // desired
-
-    block = max(
+    segment_size = max(
         MIN_SEGMENT_SIZE,
-        min(
-            MAX_SEGMENT_SIZE,
-            block,
-        ),
+        min(MAX_SEGMENT_SIZE, segment_size),
     )
 
-    result = []
-
-    for start in range(0, size, block):
-        end = min(
-            size,
-            start + block,
-        ) - 1
-
-        result.append(
-            _Segment(
-                start=start,
-                end=end,
-                position=start,
-            )
+    return [
+        _Segment(
+            start=start,
+            end=min(size - 1, start + segment_size - 1),
+            position=start,
         )
-
-    return result
-
-
-async def _disk_operation(function, *args):
-    """
-    Complete an active filesystem operation before propagating
-    cancellation, preventing background writes into deleted files.
-    """
-
-    task = asyncio.create_task(
-        asyncio.to_thread(
-            function,
-            *args,
-        )
-    )
-
-    try:
-        return await asyncio.shield(task)
-
-    except asyncio.CancelledError:
-        await asyncio.gather(
-            task,
-            return_exceptions=True,
-        )
-
-        raise
+        for start in range(0, size, segment_size)
+    ]
 
 
-def _write_at(handle, position, data):
-    handle.seek(position)
-
-    view = memoryview(data)
-
-    written = 0
-
-    while written < len(view):
-        count = handle.write(
-            view[written:]
-        )
-
-        if count is None or count <= 0:
-            raise OSError(
-                "Unable to write download data."
-            )
-
-        written += count
-
-    return written
-
-
-def _prepare_destination(dest, size=0):
-    with open(
-        dest,
-        "wb",
-        buffering=WRITE_BUFFER,
-    ) as output:
-        if size:
-            output.truncate(size)
+# ============================================================
+# Download transfer
+# ============================================================
 
 
 class _Transfer:
-    """
-    Per-file transfer state, including partial segment positions
-    and URL refresh history.
-    """
-
     def __init__(
         self,
         item,
         dest,
-        connections,
-        progress,
+        connections=16,
+        progress=None,
     ):
         self.item = dict(item)
         self.dest = os.fspath(dest)
 
-        self.connections = max(
-            1,
-            min(
-                MAX_CONNECTIONS,
-                _safe_int(connections) or 1,
-            ),
+        self.connections = _connection_count(
+            connections
         )
 
         self.expected = _safe_int(
@@ -1254,24 +1229,33 @@ class _Transfer:
 
         self.session = _get_session()
 
-        self.etag = None
-
         self.parts = []
-
-        self.refreshes = 0
-        self.retries = 0
-
-        self.reduced_headers = False
-
-        self.last_disk_check = 0
-
-        self.force_single = (
-            self.connections == 1
-        )
+        self.etag = None
 
         self.full_position = 0
         self.full_etag = None
         self.full_ranges = False
+
+        self.retries = 0
+        self.refreshes = 0
+        self.network_failures = 0
+
+        self.reduced_headers = False
+        self.last_disk_check = 0
+
+        self.started = time.monotonic()
+
+        self.last_status = 0
+        self.last_error = None
+
+        self.force_single = (
+            self.connections == 1
+            or 0 < self.expected < MIN_SPLIT_SIZE
+            or self.item.get("ranges") is False
+        )
+
+        if self.force_single:
+            self.connections = 1
 
     def _headers(self):
         return _item_headers(
@@ -1285,7 +1269,13 @@ class _Transfer:
         if not size:
             return
 
-        if self.expected and self.expected != size:
+        if self.expected and size != self.expected:
+            log.error(
+                "FILE SIZE MISMATCH | expected=%d received=%d",
+                self.expected,
+                size,
+            )
+
             raise _Changed(
                 "The source file size changed during the download."
             )
@@ -1297,76 +1287,125 @@ class _Transfer:
         self.progress.set_total(size)
 
     def _check_space(self):
-        if (
+        difference = (
             self.progress.done - self.last_disk_check
-            >= DISK_CHECK_EVERY
-        ):
+        )
+
+        if difference >= DISK_CHECK_EVERY:
             _check_disk()
 
-            self.last_disk_check = (
-                self.progress.done
-            )
+            self.last_disk_check = self.progress.done
 
     def _reduce_connections(self):
         previous = self.connections
 
         self.connections = max(
             1,
-            self.connections // 2,
+            previous // 2,
         )
 
-        if self.connections != previous:
-            log.info(
-                "Download concurrency reduced: %d -> %d",
+        if previous != self.connections:
+            log.warning(
+                "Download connections reduced | %d -> %d",
                 previous,
                 self.connections,
             )
 
+    async def _restart_single(self):
+        self.parts.clear()
+
+        self.etag = None
+
+        self.full_position = 0
+        self.full_etag = None
+        self.full_ranges = False
+
+        self.progress.reset()
+
+        self.last_disk_check = 0
+
+        await _disk_operation(
+            _prepare_destination,
+            self.dest,
+            0,
+        )
+
+    async def _switch_to_single(self, reason):
+        log.warning(
+            "SINGLE STREAM FALLBACK | "
+            "source=%s reason=%s previous_connections=%d",
+            _source_name(self.item),
+            reason,
+            self.connections,
+        )
+
+        self.force_single = True
+        self.connections = 1
+
+        await self._restart_single()
+
+    # --------------------------------------------------------
+    # Temporary URL refresh
+    # --------------------------------------------------------
+
     async def _refresh(self):
         if self.refreshes >= MAX_REFRESH_ATTEMPTS:
-            raise DownloadError(
+            raise LinkExpired(
                 "The temporary download URL expired "
                 "and could not be refreshed."
             )
 
-        source = self.item.get("source")
+        source = _source_name(self.item)
 
-        if source not in {
-            "diskwala",
-            "terabox",
-        }:
+        if source not in {"diskwala", "terabox"}:
             raise LinkExpired(
-                "The direct download link expired."
+                "The direct download URL expired."
             )
 
         from handlers import resolver
 
         self.refreshes += 1
 
-        fresh = await asyncio.wait_for(
-            resolver.refresh_url(
-                dict(self.item)
-            ),
-            timeout=180,
+        log.info(
+            "URL REFRESH START | source=%s attempt=%d/%d",
+            source,
+            self.refreshes,
+            MAX_REFRESH_ATTEMPTS,
         )
 
-        if (
-            not isinstance(fresh, dict)
-            or not fresh.get("url")
-        ):
-            raise DownloadError(
-                "The temporary download URL expired "
-                "and could not be refreshed."
+        try:
+            fresh = await asyncio.wait_for(
+                resolver.refresh_url(
+                    dict(self.item)
+                ),
+                timeout=REFRESH_TIMEOUT,
             )
 
-        _check_url(
-            fresh["url"]
-        )
+        except asyncio.CancelledError:
+            raise
 
-        if (
-            fresh.get("source")
-            and fresh.get("source") != source
-        ):
+        except NETWORK_ERRORS:
+            raise
+
+        except Exception as exc:
+            log.warning(
+                "URL REFRESH FAILED | source=%s error=%s",
+                source,
+                type(exc).__name__,
+            )
+
+            raise LinkExpired(
+                "The temporary download URL could not be refreshed."
+            ) from None
+
+        if not isinstance(fresh, dict) or not fresh.get("url"):
+            raise LinkExpired(
+                "The resolver did not return a usable download URL."
+            )
+
+        _check_url(fresh["url"])
+
+        if fresh.get("source") and fresh["source"] != source:
             raise _Changed(
                 "The refreshed file source does not match."
             )
@@ -1380,22 +1419,21 @@ class _Transfer:
         if not isinstance(new_ref, dict):
             new_ref = {}
 
-        for key in (
-            "file_id",
-            "fs_id",
-            "fid",
-        ):
+        matching_id = False
+
+        for key in ("file_id", "fs_id", "fid"):
             old_id = old_ref.get(key)
             new_id = new_ref.get(key)
 
-            if (
-                old_id is not None
-                and new_id is not None
-                and str(old_id) != str(new_id)
-            ):
+            if old_id is None or new_id is None:
+                continue
+
+            if str(old_id) != str(new_id):
                 raise _Changed(
-                    "The refreshed link points to another file."
+                    "The refreshed URL points to a different file."
                 )
+
+            matching_id = True
 
         old_name = toolkits.clean_filename(
             self.item.get("name"),
@@ -1411,16 +1449,7 @@ class _Transfer:
             old_name != "file"
             and new_name != "file"
             and old_name != new_name
-            and not any(
-                old_ref.get(key)
-                and str(old_ref.get(key))
-                == str(new_ref.get(key))
-                for key in (
-                    "file_id",
-                    "fs_id",
-                    "fid",
-                )
-            )
+            and not matching_id
         ):
             raise _Changed(
                 "The refreshed file identity could not be verified."
@@ -1434,6 +1463,10 @@ class _Transfer:
 
         updated.update(fresh)
 
+        updated["source"] = source
+        updated["name"] = old_name
+        updated["size"] = self.expected
+
         updated["headers"] = dict(
             fresh.get("headers") or {}
         )
@@ -1443,25 +1476,21 @@ class _Transfer:
             **new_ref,
         }
 
-        updated["name"] = old_name
-        updated["size"] = self.expected
-        updated["source"] = source
-
         self.item = updated
 
         self.reduced_headers = False
 
         log.info(
-            "Download URL refreshed | source=%s attempt=%d",
+            "URL REFRESH SUCCESS | source=%s attempt=%d",
             source,
             self.refreshes,
         )
 
-    async def _inspect(self):
-        """
-        Check whether the server actually supports byte ranges.
-        """
+    # --------------------------------------------------------
+    # Inspect support for parallel downloading
+    # --------------------------------------------------------
 
+    async def _inspect(self):
         headers = self._headers()
 
         headers["Range"] = "bytes=0-0"
@@ -1472,6 +1501,8 @@ class _Transfer:
             self.item["url"],
             headers,
         ) as response:
+            self.last_status = response.status
+
             _check_status(
                 response,
                 ranged=True,
@@ -1482,36 +1513,31 @@ class _Transfer:
                 self.item,
             )
 
-            if response.status != 206:
-                if response.status == 200:
-                    self._set_size(
-                        response.content_length
-                    )
+            if response.status == 200:
+                self._set_size(
+                    response.content_length
+                )
 
-                raise _NoRange()
+                raise _NoRange(200)
+
+            if response.status != 206:
+                raise _NoRange(response.status)
 
             start, end, total = _content_range(
                 response
             )
 
             if start != 0 or end != 0:
-                raise _NoRange()
+                raise _NoRange(response.status)
 
-            data = await response.content.readexactly(
-                1
-            )
-
-            if len(data) != 1:
-                raise _Retry()
+            await response.content.readexactly(1)
 
             if await response.content.read(1):
-                raise _NoRange()
+                raise _NoRange(response.status)
 
             self._set_size(total)
 
-            tag = _strong_etag(
-                response.headers
-            )
+            tag = _strong_etag(response.headers)
 
             if self.etag and tag != self.etag:
                 raise _Changed(
@@ -1521,6 +1547,10 @@ class _Transfer:
             self.etag = tag
 
             return total, tag
+
+    # --------------------------------------------------------
+    # Write downloaded bytes
+    # --------------------------------------------------------
 
     async def _write(
         self,
@@ -1549,6 +1579,184 @@ class _Transfer:
 
         return written
 
+    # --------------------------------------------------------
+    # Single-stream download
+    # --------------------------------------------------------
+
+    async def _single(self):
+        resume = bool(
+            self.full_position
+            and self.full_etag
+            and self.full_ranges
+            and (
+                not self.expected
+                or self.full_position < self.expected
+            )
+        )
+
+        if self.full_position and not resume:
+            await self._restart_single()
+
+        headers = self._headers()
+
+        if resume:
+            headers["Range"] = (
+                f"bytes={self.full_position}-"
+            )
+
+            headers["If-Range"] = self.full_etag
+
+        log.info(
+            "SINGLE DOWNLOAD | source=%s "
+            "resume=%s position=%d expected=%d",
+            _source_name(self.item),
+            resume,
+            self.full_position,
+            self.expected,
+        )
+
+        async with _Open(
+            self.session,
+            "GET",
+            self.item["url"],
+            headers,
+        ) as response:
+            self.last_status = response.status
+
+            _check_status(
+                response,
+                ranged=resume,
+            )
+
+            content_type = _check_content(
+                response,
+                self.item,
+            )
+
+            tag = _strong_etag(
+                response.headers
+            )
+
+            log.info(
+                "FILE RESPONSE | HTTP=%d length=%s type=%s",
+                response.status,
+                response.content_length,
+                content_type[:80],
+            )
+
+            if response.status == 206:
+                start, end, total = _content_range(
+                    response
+                )
+
+                if start != self.full_position:
+                    raise _NoRange(response.status)
+
+                if end != total - 1:
+                    raise _NoRange(response.status)
+
+                if resume and tag != self.full_etag:
+                    raise _Changed(
+                        "The file identity changed while resuming."
+                    )
+
+                self._set_size(total)
+
+                self.full_ranges = True
+
+            elif response.status == 200:
+                if resume:
+                    if (
+                        self.full_etag
+                        and tag
+                        and tag != self.full_etag
+                    ):
+                        raise _Changed(
+                            "The source file changed while resuming."
+                        )
+
+                    await self._restart_single()
+
+                self._set_size(
+                    response.content_length
+                )
+
+                self.full_ranges = (
+                    response.headers.get(
+                        "Accept-Ranges",
+                        "",
+                    ).strip().lower() == "bytes"
+                )
+
+            else:
+                raise DownloadError(
+                    "The server returned an invalid download response."
+                )
+
+            self.full_etag = tag
+
+            remaining = max(
+                0,
+                self.expected - self.full_position,
+            )
+
+            _check_disk(remaining)
+
+            mode = "r+b" if self.full_position else "wb"
+
+            with open(
+                self.dest,
+                mode,
+                buffering=WRITE_BUFFER,
+            ) as handle:
+                async for data in response.content.iter_chunked(
+                    BLOCK_SIZE
+                ):
+                    if not data:
+                        continue
+
+                    if (
+                        self.expected
+                        and self.full_position + len(data)
+                        > self.expected
+                    ):
+                        raise DownloadError(
+                            "The server returned more data than expected."
+                        )
+
+                    written = await self._write(
+                        handle,
+                        self.full_position,
+                        data,
+                    )
+
+                    self.full_position += written
+
+            if self.full_position <= 0:
+                raise _Refresh(response.status)
+
+            if (
+                self.expected
+                and self.full_position < self.expected
+            ):
+                log.warning(
+                    "INCOMPLETE SINGLE DOWNLOAD | "
+                    "received=%d expected=%d",
+                    self.full_position,
+                    self.expected,
+                )
+
+                raise _Retry()
+
+            if not self.expected:
+                self._set_size(
+                    self.full_position
+                )
+
+    # --------------------------------------------------------
+    # Parallel segment download
+    # --------------------------------------------------------
+
     async def _download_segment(
         self,
         handle,
@@ -1572,6 +1780,8 @@ class _Transfer:
             self.item["url"],
             headers,
         ) as response:
+            self.last_status = response.status
+
             _check_status(
                 response,
                 ranged=True,
@@ -1588,10 +1798,10 @@ class _Transfer:
                     and received_tag != self.etag
                 ):
                     raise _Changed(
-                        "The source file changed during the download."
+                        "The remote file changed during downloading."
                     )
 
-                raise _NoRange()
+                raise _NoRange(response.status)
 
             _check_content(
                 response,
@@ -1606,7 +1816,7 @@ class _Transfer:
                 start != part.position
                 or end != part.end
             ):
-                raise _NoRange()
+                raise _NoRange(response.status)
 
             if total != self.expected:
                 raise _Changed(
@@ -1619,7 +1829,7 @@ class _Transfer:
 
             if self.etag and received_tag != self.etag:
                 raise _Changed(
-                    "The source file identity changed during the download."
+                    "The source file identity changed during downloading."
                 )
 
             async for data in response.content.iter_chunked(
@@ -1630,7 +1840,7 @@ class _Transfer:
 
                 if len(data) > part.remaining:
                     raise DownloadError(
-                        "The server returned an oversized file segment."
+                        "The file server returned an oversized segment."
                     )
 
                 written = await self._write(
@@ -1663,10 +1873,7 @@ class _Transfer:
                 buffering=WRITE_BUFFER,
             ) as handle:
                 while True:
-                    part = next(
-                        iterator,
-                        None,
-                    )
+                    part = next(iterator, None)
 
                     if part is None:
                         return
@@ -1682,16 +1889,12 @@ class _Transfer:
         )
 
         tasks = [
-            asyncio.create_task(
-                worker()
-            )
+            asyncio.create_task(worker())
             for _ in range(count)
         ]
 
         try:
-            await asyncio.gather(
-                *tasks
-            )
+            await asyncio.gather(*tasks)
 
         finally:
             for task in tasks:
@@ -1707,10 +1910,15 @@ class _Transfer:
         if not self.parts:
             size, tag = await self._inspect()
 
-            if (
-                size < MIN_SPLIT_SIZE
-                or not tag
-            ):
+            if size < MIN_SPLIT_SIZE:
+                raise _NoRange()
+
+            if not tag:
+                log.info(
+                    "Parallel download disabled: "
+                    "strong file validator unavailable."
+                )
+
                 raise _NoRange()
 
             _check_disk(size)
@@ -1727,9 +1935,11 @@ class _Transfer:
             )
 
             log.info(
-                "Parallel download | connections=%d segments=%d",
+                "PARALLEL DOWNLOAD | connections=%d "
+                "segments=%d size=%d",
                 self.connections,
                 len(self.parts),
+                size,
             )
 
         await self._parallel_round()
@@ -1745,215 +1955,55 @@ class _Transfer:
                 "The downloaded file segments are incomplete."
             )
 
-    async def _restart_single(self):
-        self.parts.clear()
-
-        self.full_position = 0
-        self.full_etag = None
-        self.full_ranges = False
-
-        self.etag = None
-
-        self.progress.reset()
-
-        self.last_disk_check = 0
-
-        await _disk_operation(
-            _prepare_destination,
-            self.dest,
-            0,
-        )
-
-    async def _single(self):
-        resume = bool(
-            self.full_position
-            and self.full_etag
-            and self.full_ranges
-        )
-
-        if self.full_position and not resume:
-            await self._restart_single()
-
-        headers = self._headers()
-
-        if resume:
-            headers["Range"] = (
-                f"bytes={self.full_position}-"
-            )
-
-            headers["If-Range"] = self.full_etag
-
-        async with _Open(
-            self.session,
-            "GET",
-            self.item["url"],
-            headers,
-        ) as response:
-            _check_status(
-                response,
-                ranged=resume,
-            )
-
-            _check_content(
-                response,
-                self.item,
-            )
-
-            tag = _strong_etag(
-                response.headers
-            )
-
-            if response.status == 206:
-                start, end, total = _content_range(
-                    response
-                )
-
-                if start != self.full_position:
-                    raise _NoRange()
-
-                if end != total - 1:
-                    raise _NoRange()
-
-                if resume and tag != self.full_etag:
-                    raise _Changed(
-                        "The source file changed during the download."
-                    )
-
-                self._set_size(total)
-
-                self.full_ranges = True
-
-            elif response.status == 200:
-                if resume:
-                    if (
-                        self.full_etag
-                        and tag
-                        and tag != self.full_etag
-                    ):
-                        raise _Changed(
-                            "The source file changed during the download."
-                        )
-
-                    await self._restart_single()
-
-                self._set_size(
-                    response.content_length
-                )
-
-                self.full_ranges = (
-                    response.headers.get(
-                        "Accept-Ranges",
-                        "",
-                    ).lower()
-                    == "bytes"
-                )
-
-            else:
-                raise DownloadError(
-                    "The server returned an invalid download response."
-                )
-
-            self.full_etag = tag
-
-            if self.expected:
-                remaining = max(
-                    0,
-                    self.expected - self.full_position,
-                )
-
-                _check_disk(remaining)
-
-            else:
-                _check_disk()
-
-            mode = (
-                "r+b"
-                if self.full_position
-                else "wb"
-            )
-
-            with open(
-                self.dest,
-                mode,
-                buffering=WRITE_BUFFER,
-            ) as handle:
-                async for data in response.content.iter_chunked(
-                    BLOCK_SIZE
-                ):
-                    if not data:
-                        continue
-
-                    if (
-                        self.expected
-                        and self.full_position + len(data)
-                        > self.expected
-                    ):
-                        raise DownloadError(
-                            "The server returned more data than expected."
-                        )
-
-                    written = await self._write(
-                        handle,
-                        self.full_position,
-                        data,
-                    )
-
-                    self.full_position += written
-
-            if self.full_position <= 0:
-                raise _Refresh(
-                    response.status
-                )
-
-            if (
-                self.expected
-                and self.full_position < self.expected
-            ):
-                raise _Retry()
-
-            if not self.expected:
-                self._set_size(
-                    self.full_position
-                )
+    # --------------------------------------------------------
+    # Automatic failure recovery
+    # --------------------------------------------------------
 
     async def _recover(self, error):
-        self.retries += 1
+        status = getattr(error, "status", 0)
 
-        if self.retries > MAX_RETRIES:
-            if isinstance(error, _Retry):
-                if error.status == 429:
-                    raise DownloadError(
-                        "The download server is rate limiting requests."
-                    )
+        self.last_error = type(error).__name__
 
-            raise DownloadError(
-                "The download failed after repeated attempts."
-            )
+        if status:
+            self.last_status = status
 
-        if isinstance(error, _ReduceHeaders):
-            if self.reduced_headers:
-                raise DownloadError(
-                    "The download server rejected the request headers."
-                )
+        log.warning(
+            "DOWNLOAD RECOVERY | "
+            "source=%s error=%s HTTP=%s "
+            "retry=%d/%d refresh=%d/%d "
+            "connections=%d single=%s "
+            "downloaded=%d expected=%d",
+            _source_name(self.item),
+            self.last_error,
+            status or "-",
+            self.retries,
+            MAX_RETRIES,
+            self.refreshes,
+            MAX_REFRESH_ATTEMPTS,
+            self.connections,
+            self.force_single,
+            self.progress.done,
+            self.expected,
+        )
 
-            self.reduced_headers = True
-
-            return
-
+        # Range support is optional. Falling back from a
+        # parallel probe does not consume a network retry.
         if isinstance(error, _NoRange):
             if not self.force_single:
-                log.info(
-                    "Switching to a single connection."
+                await self._switch_to_single(
+                    "range-not-supported"
                 )
-
-                self.force_single = True
-                self.connections = 1
-
-                await self._restart_single()
 
                 return
 
             if self.full_position:
+                self.retries += 1
+
+                if self.retries > MAX_RETRIES:
+                    raise DownloadError(
+                        "The interrupted download could not be resumed."
+                    )
+
                 await self._restart_single()
 
                 return
@@ -1962,38 +2012,69 @@ class _Transfer:
                 "The server returned an invalid byte range."
             )
 
-        if isinstance(
-            error,
-            (
-                _Refresh,
-                NotAFile,
-            ),
-        ):
-            status = getattr(
-                error,
-                "status",
-                0,
+        if isinstance(error, _ReduceHeaders):
+            if self.reduced_headers:
+                raise DownloadError(
+                    "The file server rejected the request headers."
+                )
+
+            self.reduced_headers = True
+
+            log.warning(
+                "Retrying with reduced request headers."
             )
 
-            if status == 403:
-                self._reduce_connections()
+            return
 
-            if self.item.get("source") not in {
-                "diskwala",
-                "terabox",
-            }:
+        self.retries += 1
+
+        if self.retries > MAX_RETRIES:
+            if status == 429:
+                raise DownloadError(
+                    "The file server is rate limiting downloads."
+                )
+
+            if isinstance(error, asyncio.TimeoutError):
+                raise DownloadError(
+                    "The file server repeatedly timed out."
+                )
+
+            if isinstance(error, NotAFile):
+                raise DownloadError(
+                    "The file server repeatedly returned a web page "
+                    "instead of a downloadable file."
+                )
+
+            if isinstance(error, _Refresh):
+                raise LinkExpired(
+                    "The temporary download URL is no longer available."
+                )
+
+            raise DownloadError(
+                "The download failed after repeated attempts."
+            )
+
+        # A temporary URL expired or returned a page.
+        if isinstance(error, (_Refresh, NotAFile)):
+            source = _source_name(self.item)
+
+            if source not in {"diskwala", "terabox"}:
                 if isinstance(error, NotAFile):
-                    raise error
+                    raise DownloadError(
+                        "The download server returned a web page."
+                    )
 
                 raise LinkExpired(
-                    "The direct download URL expired."
+                    "The direct download URL is unavailable."
+                )
+
+            if status == 403 and not self.force_single:
+                await self._switch_to_single(
+                    "range-access-rejected"
                 )
 
             await asyncio.sleep(
-                min(
-                    3,
-                    self.retries,
-                )
+                min(3, self.retries)
             )
 
             await self._refresh()
@@ -2001,49 +2082,83 @@ class _Transfer:
             if self.parts:
                 await self._inspect()
 
-            elif (
-                self.full_position
-                and not (
-                    self.full_ranges
-                    and self.full_etag
-                )
-            ):
-                await self._restart_single()
+            elif self.full_position:
+                if not (
+                    self.full_etag
+                    and self.full_ranges
+                ):
+                    await self._restart_single()
 
             return
 
+        # HTTP rate limiting and temporary server errors.
         if isinstance(error, _Retry):
-            if error.status in {
-                429,
-                503,
-            }:
-                self._reduce_connections()
+            if not self.force_single:
+                if status in {429, 503}:
+                    self._reduce_connections()
 
-            await asyncio.sleep(
-                _delay(
-                    self.retries,
-                    error.delay,
-                )
+                if (
+                    self.connections <= 1
+                    or self.retries >= 3
+                ):
+                    await self._switch_to_single(
+                        "repeated-http-failure"
+                    )
+
+            delay = _delay(
+                self.retries,
+                error.delay,
             )
+
+            log.warning(
+                "HTTP RETRY | status=%s delay=%.1fs",
+                status or "-",
+                delay,
+            )
+
+            await asyncio.sleep(delay)
 
             return
 
-        if isinstance(
-            error,
-            (
-                aiohttp.ClientError,
-                asyncio.TimeoutError,
-                asyncio.IncompleteReadError,
-            ),
-        ):
-            if self.retries >= 3:
-                self._reduce_connections()
+        # Transport-level interruptions.
+        if isinstance(error, NETWORK_ERRORS):
+            self.network_failures += 1
 
-            await asyncio.sleep(
-                _delay(
-                    self.retries
+            if isinstance(
+                error,
+                (
+                    aiohttp.ClientConnectorCertificateError,
+                    aiohttp.ClientConnectorSSLError,
+                ),
+            ):
+                raise DownloadError(
+                    "The file server's secure connection "
+                    "could not be verified."
                 )
+
+            if not self.force_single:
+                if self.network_failures >= 2:
+                    await self._switch_to_single(
+                        "repeated-network-interruption"
+                    )
+
+                else:
+                    self._reduce_connections()
+
+                    if self.connections <= 1:
+                        await self._switch_to_single(
+                            "connection-reduction"
+                        )
+
+            delay = _delay(self.retries)
+
+            log.warning(
+                "NETWORK RETRY | error=%s delay=%.1fs",
+                type(error).__name__,
+                delay,
             )
+
+            await asyncio.sleep(delay)
 
             return
 
@@ -2051,25 +2166,24 @@ class _Transfer:
             "The download could not be recovered."
         )
 
+    # --------------------------------------------------------
+    # Final verification
+    # --------------------------------------------------------
+
     async def _verify(self):
         if not os.path.isfile(self.dest):
             raise DownloadError(
                 "The downloaded file was not created."
             )
 
-        actual = os.path.getsize(
-            self.dest
-        )
+        actual = os.path.getsize(self.dest)
 
         if actual <= 0:
             raise DownloadError(
                 "The downloaded file is empty."
             )
 
-        if (
-            self.expected
-            and actual != self.expected
-        ):
+        if self.expected and actual != self.expected:
             raise DownloadError(
                 "The downloaded file size does not match the original."
             )
@@ -2079,44 +2193,42 @@ class _Transfer:
                 "The downloaded byte count is incomplete."
             )
 
-        if self.parts:
-            if any(
-                not part.complete
-                for part in self.parts
-            ):
-                raise DownloadError(
-                    "One or more file segments were not completed."
-                )
+        if self.parts and any(
+            not part.complete
+            for part in self.parts
+        ):
+            raise DownloadError(
+                "One or more file segments were not completed."
+            )
 
         self.progress.set_total(actual)
 
         return actual
+
+    # --------------------------------------------------------
+    # Main transfer loop
+    # --------------------------------------------------------
 
     async def run(self):
         _check_url(
             self.item.get("url")
         )
 
-        if self.expected:
-            _check_disk(
-                self.expected
-            )
-        else:
-            _check_disk()
+        _check_disk(self.expected)
 
         completed = False
 
         self.progress.start()
 
-        recoverable = (
-            _Retry,
-            _Refresh,
-            _NoRange,
-            _ReduceHeaders,
-            NotAFile,
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            asyncio.IncompleteReadError,
+        log.info(
+            "DOWNLOAD START | "
+            "version=%s source=%s "
+            "expected=%d connections=%d single=%s",
+            VERSION,
+            _source_name(self.item),
+            self.expected,
+            self.connections,
+            self.force_single,
         )
 
         try:
@@ -2124,12 +2236,33 @@ class _Transfer:
                 try:
                     if self.force_single:
                         await self._single()
+
                     else:
                         await self._parallel()
 
                     written = await self._verify()
 
                     completed = True
+
+                    elapsed = max(
+                        0.001,
+                        time.monotonic() - self.started,
+                    )
+
+                    speed = written / elapsed / MIB
+
+                    log.info(
+                        "DOWNLOAD SUCCESS | "
+                        "source=%s bytes=%d "
+                        "elapsed=%.2fs speed=%.2fMiB/s "
+                        "retries=%d refreshes=%d",
+                        _source_name(self.item),
+                        written,
+                        elapsed,
+                        speed,
+                        self.retries,
+                        self.refreshes,
+                    )
 
                     return written
 
@@ -2139,7 +2272,7 @@ class _Transfer:
                 except _Changed:
                     raise
 
-                except recoverable as error:
+                except RECOVERABLE_ERRORS as error:
                     pending_error = error
 
                     while True:
@@ -2156,27 +2289,66 @@ class _Transfer:
                         except _Changed:
                             raise
 
-                        except recoverable as next_error:
+                        except RECOVERABLE_ERRORS as next_error:
                             pending_error = next_error
 
-                except OSError as exc:
-                    if exc.errno == errno.ENOSPC:
-                        raise DownloadError(
-                            "The server does not have enough free disk space."
-                        ) from None
+        except asyncio.CancelledError:
+            log.info(
+                "DOWNLOAD CANCELLED | source=%s bytes=%d",
+                _source_name(self.item),
+                self.progress.done,
+            )
 
-                    if exc.errno in {
-                        errno.EACCES,
-                        errno.EPERM,
-                        errno.EROFS,
-                    }:
-                        raise DownloadError(
-                            "The server cannot write to the download directory."
-                        ) from None
+            raise
 
-                    raise DownloadError(
-                        "The server could not save the downloaded file."
-                    ) from None
+        except DownloadError as exc:
+            log.error(
+                "DOWNLOAD FAILED | "
+                "source=%s error=%s "
+                "last_error=%s HTTP=%s "
+                "retries=%d refreshes=%d "
+                "downloaded=%d expected=%d "
+                "single=%s elapsed=%.2fs reason=%s",
+                _source_name(self.item),
+                type(exc).__name__,
+                self.last_error or "-",
+                self.last_status or "-",
+                self.retries,
+                self.refreshes,
+                self.progress.done,
+                self.expected,
+                self.force_single,
+                time.monotonic() - self.started,
+                str(exc),
+            )
+
+            raise
+
+        except OSError as exc:
+            log.error(
+                "DOWNLOAD DISK ERROR | "
+                "errno=%s error=%s",
+                exc.errno,
+                type(exc).__name__,
+            )
+
+            if exc.errno == errno.ENOSPC:
+                raise DownloadError(
+                    "The server does not have enough free disk space."
+                ) from None
+
+            if exc.errno in {
+                errno.EACCES,
+                errno.EPERM,
+                errno.EROFS,
+            }:
+                raise DownloadError(
+                    "The server cannot write to the download directory."
+                ) from None
+
+            raise DownloadError(
+                "The server could not save the downloaded file."
+            ) from None
 
         finally:
             try:
@@ -2186,9 +2358,12 @@ class _Transfer:
 
             finally:
                 if not completed:
-                    toolkits.remove_file(
-                        self.dest
-                    )
+                    toolkits.remove_file(self.dest)
+
+
+# ============================================================
+# Direct URL probing
+# ============================================================
 
 
 async def probe(
@@ -2199,28 +2374,23 @@ async def probe(
     use_range=True,
 ):
     """
-    Probe a direct HTTP file URL without downloading its full body.
+    Inspect a direct download URL without saving the file.
     """
 
     _check_url(url)
 
-    active_headers = _clean_headers(
-        headers
-    )
-
-    attempts = 0
+    active_headers = _clean_headers(headers)
 
     ranged = bool(use_range)
 
+    attempts = 0
+    reduced = False
+
     while True:
-        request_headers = dict(
-            active_headers
-        )
+        request_headers = dict(active_headers)
 
         if ranged:
-            request_headers["Range"] = (
-                "bytes=0-0"
-            )
+            request_headers["Range"] = "bytes=0-0"
 
         try:
             async with _Open(
@@ -2243,7 +2413,7 @@ async def probe(
                     content_type = response.headers.get(
                         "Content-Type",
                         "",
-                    ).split(";", 1)[0].lower()
+                    ).split(";", 1)[0].strip().lower()
 
                 if response.status == 206:
                     start, end, size = _content_range(
@@ -2251,7 +2421,7 @@ async def probe(
                     )
 
                     if start != 0:
-                        raise _NoRange()
+                        raise _NoRange(response.status)
 
                     ranges = True
 
@@ -2283,54 +2453,62 @@ async def probe(
         except _NoRange:
             if not ranged:
                 raise DownloadError(
-                    "The download server returned an invalid response."
+                    "The file server returned an invalid response."
                 ) from None
+
+            log.info(
+                "URL probe switching to ordinary GET."
+            )
 
             ranged = False
 
-        except _Refresh:
+        except _Refresh as exc:
+            log.warning(
+                "URL PROBE UNAVAILABLE | HTTP=%s",
+                exc.status,
+            )
+
             raise LinkExpired(
-                "The direct download link is unavailable."
+                "The direct download URL is unavailable."
             ) from None
 
         except _ReduceHeaders:
-            if attempts:
+            if reduced:
                 raise DownloadError(
-                    "The server rejected the request headers."
+                    "The file server rejected the request headers."
                 ) from None
 
+            reduced = True
             active_headers = _clean_headers()
 
-            attempts += 1
-
-        except (
-            _Retry,
-            aiohttp.ClientError,
-            asyncio.TimeoutError,
-            asyncio.IncompleteReadError,
-        ) as exc:
+        except (_Retry,) + NETWORK_ERRORS as exc:
             attempts += 1
 
             if attempts > MAX_RETRIES:
                 raise DownloadError(
-                    "The download server is temporarily unavailable."
+                    "The file server is temporarily unavailable."
                 ) from None
 
-            await asyncio.sleep(
-                _delay(
-                    attempts,
-                    getattr(
-                        exc,
-                        "delay",
-                        None,
-                    ),
-                )
+            delay = _delay(
+                attempts,
+                getattr(exc, "delay", None),
             )
+
+            log.warning(
+                "URL PROBE RETRY | "
+                "attempt=%d error=%s HTTP=%s delay=%.1fs",
+                attempts,
+                type(exc).__name__,
+                getattr(exc, "status", 0) or "-",
+                delay,
+            )
+
+            await asyncio.sleep(delay)
 
 
 async def probe_item(url):
     """
-    Preserve the direct-file item format used by handlers/resolver.py.
+    Return a direct-file item compatible with handlers/resolver.py.
     """
 
     _check_url(url)
@@ -2357,11 +2535,17 @@ async def probe_item(url):
         "folder": "",
         "ref": {},
         "content_type": content_type,
+        "ranges": details["ranges"],
         "media": toolkits.media_type(
             name,
             content_type,
         ),
     }
+
+
+# ============================================================
+# Public download entry point
+# ============================================================
 
 
 async def fetch(
@@ -2373,28 +2557,25 @@ async def fetch(
     """
     Download a resolved file into dest.
 
-    Args:
-        item:
-            Resolver item containing url, headers, size, name,
-            source and ref.
+    Parameters
+    ----------
+    item:
+        Dictionary returned by the existing resolver.
 
-        dest:
-            Destination file path.
+    dest:
+        Destination file path.
 
-        connections:
-            Maximum number of simultaneous ranged requests.
+    connections:
+        1, 8, 16, or normal/fast/max.
 
-        progress:
-            Sync or async callable receiving (done, total).
+    progress:
+        Optional synchronous or asynchronous callback:
+        progress(downloaded_bytes, total_bytes)
 
-    Returns:
+    Returns
+    -------
+    int
         Number of verified downloaded bytes.
-
-    Raises:
-        DownloadError
-        LinkExpired
-        NotAFile
-        asyncio.CancelledError
     """
 
     if not isinstance(item, dict):
@@ -2412,9 +2593,7 @@ async def fetch(
             "The download destination is missing."
         )
 
-    _check_url(
-        item["url"]
-    )
+    _check_url(item["url"])
 
     try:
         transfer = _Transfer(
@@ -2436,8 +2615,27 @@ async def fetch(
 
         raise
 
+    except NETWORK_ERRORS as exc:
+        toolkits.remove_file(dest)
+
+        log.error(
+            "UNRECOVERED NETWORK ERROR | "
+            "source=%s error=%s",
+            _source_name(item),
+            type(exc).__name__,
+        )
+
+        raise DownloadError(
+            "The download connection was interrupted."
+        ) from None
+
     except OSError as exc:
         toolkits.remove_file(dest)
+
+        log.error(
+            "UNRECOVERED DISK ERROR | errno=%s",
+            exc.errno,
+        )
 
         if exc.errno == errno.ENOSPC:
             raise DownloadError(
@@ -2448,13 +2646,16 @@ async def fetch(
             "The server could not save the downloaded file."
         ) from None
 
-    except (
-        aiohttp.ClientError,
-        asyncio.TimeoutError,
-        asyncio.IncompleteReadError,
-    ):
+    except Exception as exc:
         toolkits.remove_file(dest)
 
+        log.error(
+            "UNEXPECTED DOWNLOAD ERROR | "
+            "source=%s error=%s",
+            _source_name(item),
+            type(exc).__name__,
+        )
+
         raise DownloadError(
-            "The download connection was interrupted."
+            "An unexpected download error occurred."
         ) from None
