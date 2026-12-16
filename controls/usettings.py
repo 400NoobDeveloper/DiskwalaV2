@@ -1,30 +1,33 @@
 """
 controls/usettings.py
 
-Private-chat user settings.
+Private-chat /usettings panel.
 
-Supported settings:
-    Download speed:
-        Normal = 1 connection.
-        Fast   = 8 connections.
-        Max    = 16 connections.
+Panel flow
+----------
+    /usettings          Main panel: THUMBNAILS, VIDEO / FILES, BACK
+    THUMBNAILS          SET THUMBNAIL, VIEW THUMBNAIL, BACK
+    SET THUMBNAIL       The next photo the user sends is saved as the
+                        custom video thumbnail.
+    VIDEO / FILES       Every tap switches between the two.
+                        VIDEO: videos are sent as playable videos.
+                        FILES: videos are sent as files (documents).
+    BACK                Main panel -> /start help page.
 
-    Video delivery:
-        Video.
-        Document.
-
-    Thumbnail quality:
-        Normal.
-        HD.
-        4K.
-
-All preferences are stored per Telegram user in MongoDB.
+Storage
+-------
+    video_as_document   stored with dbmain.set_user_setting
+    thumbnail           stored with dbmain.set_thumbnail (Telegram file_id)
+    thumbnail file      handlers/uploader.py (thumb_path, store_thumbnail,
+                        user_thumbnail)
 
 Callback prefix:
     us:
 """
 
 import logging
+import os
+import time
 
 from pyrogram import Client, enums, filters
 from pyrogram.errors import MessageNotModified, RPCError
@@ -35,168 +38,178 @@ from pyrogram.types import (
 
 from core import dbmain
 
+from handlers import callback, uploader
+
 
 log = logging.getLogger("usettings")
 
 PM = enums.ParseMode.DISABLED
 
+AWAIT_TIMEOUT = 600
 
-SPEED_OPTIONS = (
-    ("normal", "Normal"),
-    ("fast", "Fast"),
-    ("max", "Max"),
+SEND_THUMBNAIL_PROMPT = (
+    "Send the photo you want to use as your video thumbnail."
 )
 
+THUMBNAIL_SAVED = "Thumbnail saved."
 
-VIDEO_OPTIONS = (
-    ("video", "Video"),
-    ("doc", "Document"),
+THUMBNAIL_FAILED = (
+    "Could not save this photo as a thumbnail. "
+    "Please send a different photo."
 )
 
+NO_THUMBNAIL = "No thumbnail is set."
 
-THUMB_OPTIONS = (
-    ("normal", "Normal"),
-    ("hd", "HD"),
-    ("4k", "4K"),
-)
+CURRENT_THUMBNAIL = "Current thumbnail."
 
 
-SPEED_LABELS = {
-    "normal": "Normal — 1 connection",
-    "fast": "Fast — 8 connections",
-    "max": "Max — 16 connections",
-}
+# user_id -> time when the user tapped SET THUMBNAIL.
+_awaiting = {}
+
+# user_id -> (chat_id, message_id) of the THUMBNAILS panel they opened,
+# so its current value can be refreshed after a new thumbnail is saved.
+_panels = {}
 
 
-THUMB_LABELS = {
-    "normal": "Normal",
-    "hd": "HD",
-    "4k": "4K",
-}
+def _is_awaiting(user_id):
+    started = _awaiting.get(user_id)
+
+    if started is None:
+        return False
+
+    if time.monotonic() - started > AWAIT_TIMEOUT:
+        _awaiting.pop(user_id, None)
+        return False
+
+    return True
 
 
-def _mark(label, selected):
+async def _has_thumbnail(user_id):
+    if os.path.isfile(uploader.thumb_path(user_id)):
+        return True
+
+    try:
+        return bool(
+            await dbmain.get_thumbnail(user_id)
+        )
+
+    except Exception as exc:
+        log.info(
+            "Thumbnail lookup failed: %s",
+            type(exc).__name__,
+        )
+
+        return False
+
+
+async def _main_panel(user_id):
     """
-    Mark the currently selected setting.
+    Main panel text and keyboard.
     """
 
-    if selected:
-        return "✅ " + label
-
-    return label
-
-
-def _menu(settings):
-    """
-    Build the private user-settings message and keyboard.
-    """
-
-    speed = settings.get(
-        "speed_mode",
-        "max",
+    settings = await dbmain.get_user_settings(
+        user_id
     )
 
-    if speed not in SPEED_LABELS:
-        speed = "max"
-
-    video = (
-        "doc"
-        if settings.get("video_as_document", False)
-        else "video"
+    as_files = bool(
+        settings.get(
+            "video_as_document",
+            False,
+        )
     )
 
-    thumb = settings.get(
-        "thumb_quality",
-        "normal",
-    )
-
-    if thumb not in THUMB_LABELS:
-        thumb = "normal"
-
-    video_label = (
-        "Document"
-        if video == "doc"
-        else "Video"
+    thumb = (
+        "Set"
+        if await _has_thumbnail(user_id)
+        else "Not set"
     )
 
     text = (
-        "⚙️ Your settings\n\n"
+        "Variable: USER_SETTINGS\n\n"
 
-        "🚀 Download speed\n"
-        f"Selected: {SPEED_LABELS[speed]}\n\n"
+        "Description: Manage your personal settings "
+        "(custom video thumbnail and video delivery) "
+        "of this bot from one place.\n\n"
 
-        "Normal: 1 connection\n"
-        "Fast: up to 8 connections\n"
-        "Max: up to 16 connections (default)\n\n"
+        "Current Value:\n"
+        f"Thumbnail: {thumb}\n"
+        f"Send as: {'Files' if as_files else 'Video'}\n\n"
 
-        "The bot may reduce connections automatically "
-        "if the download server limits requests.\n\n"
-
-        "🎬 Send video as\n"
-        f"Selected: {video_label}\n\n"
-
-        "Video: play compatible videos in Telegram.\n"
-        "Document: receive the video as a file.\n\n"
-
-        "🖼 Thumbnail quality\n"
-        f"Selected: {THUMB_LABELS[thumb]}\n\n"
-
-        "Normal: standard thumbnail.\n"
-        "HD: high-resolution preview.\n"
-        "4K: larger preview when supported by the source.\n\n"
-
-        "Your preferences are saved automatically."
+        "Tap a button below to configure a setting."
     )
 
-    rows = [
+    markup = InlineKeyboardMarkup(
         [
-            InlineKeyboardButton(
-                "🚀 Download speed",
-                callback_data="us:none",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                _mark(label, speed == key),
-                callback_data="us:speed:" + key,
-            )
-            for key, label in SPEED_OPTIONS
-        ],
-        [
-            InlineKeyboardButton(
-                "🎬 Send video as",
-                callback_data="us:none",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                _mark(label, video == key),
-                callback_data="us:vid:" + key,
-            )
-            for key, label in VIDEO_OPTIONS
-        ],
-        [
-            InlineKeyboardButton(
-                "🖼 Thumbnail quality",
-                callback_data="us:none",
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                _mark(label, thumb == key),
-                callback_data="us:thumb:" + key,
-            )
-            for key, label in THUMB_OPTIONS
-        ],
-        [
-            InlineKeyboardButton(
-                "❌ Close",
-                callback_data="us:close",
-            )
-        ],
-    ]
+            [
+                InlineKeyboardButton(
+                    "THUMBNAILS",
+                    callback_data="us:thumbs",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "FILES" if as_files else "VIDEO",
+                    callback_data="us:vid",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "BACK",
+                    callback_data="us:back",
+                )
+            ],
+        ]
+    )
 
-    return text, InlineKeyboardMarkup(rows)
+    return text, markup
+
+
+async def _thumb_panel(user_id):
+    """
+    Thumbnails panel text and keyboard.
+    """
+
+    current = (
+        "Set"
+        if await _has_thumbnail(user_id)
+        else "Not set"
+    )
+
+    text = (
+        "Variable: THUMBNAIL\n\n"
+
+        "Description: Custom thumbnail used for the videos "
+        "this bot sends to you.\n\n"
+
+        f"Current Value: {current}\n\n"
+
+        "Tap a button below to configure this setting."
+    )
+
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "SET THUMBNAIL",
+                    callback_data="us:setthumb",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "VIEW THUMBNAIL",
+                    callback_data="us:viewthumb",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "BACK",
+                    callback_data="us:main",
+                )
+            ],
+        ]
+    )
+
+    return text, markup
 
 
 async def _answer(
@@ -222,14 +235,38 @@ async def _answer(
         )
 
 
+async def _edit(message, text, markup):
+    try:
+        await message.edit_text(
+            text,
+            reply_markup=markup,
+            parse_mode=PM,
+            disable_web_page_preview=True,
+        )
+
+    except MessageNotModified:
+        pass
+
+    except RPCError as exc:
+        log.info(
+            "Settings panel update failed: %s",
+            type(exc).__name__,
+        )
+
+
 @Client.on_message(
-    filters.command("usettings")
+    filters.command(
+        [
+            "usettings",
+            "usetting",
+        ]
+    )
     & filters.incoming,
     group=0,
 )
 async def usettings_cmd(bot, message):
     """
-    Open the private user-settings menu.
+    Open the private user-settings panel.
     """
 
     if message.chat.type != enums.ChatType.PRIVATE:
@@ -256,7 +293,7 @@ async def usettings_cmd(bot, message):
             user.first_name or "",
         )
 
-        settings = await dbmain.get_user_settings(
+        text, markup = await _main_panel(
             user.id
         )
 
@@ -278,8 +315,6 @@ async def usettings_cmd(bot, message):
 
         return
 
-    text, markup = _menu(settings)
-
     try:
         await message.reply_text(
             text,
@@ -289,7 +324,7 @@ async def usettings_cmd(bot, message):
 
     except RPCError as exc:
         log.warning(
-            "User settings menu failed: %s",
+            "User settings panel failed: %s",
             type(exc).__name__,
         )
 
@@ -300,7 +335,7 @@ async def usettings_cmd(bot, message):
 )
 async def usettings_cb(bot, query):
     """
-    Handle private user-settings buttons.
+    Handle the private user-settings buttons.
     """
 
     message = query.message
@@ -333,118 +368,142 @@ async def usettings_cb(bot, query):
 
         return
 
-    data = query.data or ""
+    parts = (query.data or "").split(":")
 
-    parts = data.split(":")
-
-    if len(parts) < 2:
-        await _answer(query)
-        return
-
-    action = parts[1]
-
-    if action == "none":
-        await _answer(query)
-        return
-
-    if action == "close":
-        await _answer(query)
-
-        try:
-            await message.delete()
-
-        except RPCError:
-            pass
-
-        return
-
-    if len(parts) != 3:
-        await _answer(
-            query,
-            "Unknown setting.",
-            show_alert=True,
-        )
-
-        return
-
-    value = parts[2]
-
-    if action == "speed":
-        if value not in SPEED_LABELS:
-            await _answer(
-                query,
-                "Invalid download speed.",
-                show_alert=True,
-            )
-
-            return
-
-        setting_key = "speed_mode"
-        setting_value = value
-
-        confirmation = (
-            "Download speed: " + SPEED_LABELS[value]
-        )
-
-    elif action == "vid":
-        if value not in ("video", "doc"):
-            await _answer(
-                query,
-                "Invalid video setting.",
-                show_alert=True,
-            )
-
-            return
-
-        setting_key = "video_as_document"
-        setting_value = value == "doc"
-
-        confirmation = (
-            "Videos will be sent as documents."
-            if setting_value
-            else "Videos will be sent as videos."
-        )
-
-    elif action == "thumb":
-        if value not in THUMB_LABELS:
-            await _answer(
-                query,
-                "Invalid thumbnail quality.",
-                show_alert=True,
-            )
-
-            return
-
-        setting_key = "thumb_quality"
-        setting_value = value
-
-        confirmation = (
-            "Thumbnail quality: " + THUMB_LABELS[value]
-        )
-
-    else:
-        await _answer(
-            query,
-            "Unknown setting.",
-            show_alert=True,
-        )
-
-        return
+    action = parts[1] if len(parts) > 1 else ""
 
     try:
-        await dbmain.set_user_setting(
-            user.id,
-            setting_key,
-            setting_value,
-        )
+        if action == "main":
+            text, markup = await _main_panel(
+                user.id
+            )
 
-        settings = await dbmain.get_user_settings(
-            user.id
+            await _answer(query)
+
+            await _edit(
+                message,
+                text,
+                markup,
+            )
+
+        elif action == "back":
+            text, markup = callback.help_page(
+                "main"
+            )
+
+            await _answer(query)
+
+            await _edit(
+                message,
+                text,
+                markup,
+            )
+
+        elif action == "thumbs":
+            _panels[user.id] = (
+                message.chat.id,
+                message.id,
+            )
+
+            text, markup = await _thumb_panel(
+                user.id
+            )
+
+            await _answer(query)
+
+            await _edit(
+                message,
+                text,
+                markup,
+            )
+
+        elif action == "setthumb":
+            _awaiting[user.id] = time.monotonic()
+
+            _panels[user.id] = (
+                message.chat.id,
+                message.id,
+            )
+
+            await _answer(query)
+
+            await message.reply_text(
+                SEND_THUMBNAIL_PROMPT,
+                quote=True,
+                parse_mode=PM,
+            )
+
+        elif action == "viewthumb":
+            await _answer(query)
+
+            path = await uploader.user_thumbnail(
+                bot,
+                user.id,
+            )
+
+            if path:
+                await bot.send_photo(
+                    message.chat.id,
+                    path,
+                    caption=CURRENT_THUMBNAIL,
+                )
+
+            else:
+                await message.reply_text(
+                    NO_THUMBNAIL,
+                    quote=True,
+                    parse_mode=PM,
+                )
+
+        elif action == "vid":
+            settings = await dbmain.get_user_settings(
+                user.id
+            )
+
+            as_files = not bool(
+                settings.get(
+                    "video_as_document",
+                    False,
+                )
+            )
+
+            await dbmain.set_user_setting(
+                user.id,
+                "video_as_document",
+                as_files,
+            )
+
+            text, markup = await _main_panel(
+                user.id
+            )
+
+            await _answer(
+                query,
+                (
+                    "Videos will be sent as files."
+                    if as_files
+                    else "Videos will be sent as videos."
+                ),
+            )
+
+            await _edit(
+                message,
+                text,
+                markup,
+            )
+
+        else:
+            await _answer(query)
+
+    except RPCError as exc:
+        log.info(
+            "Settings button failed: %s",
+            type(exc).__name__,
         )
 
     except Exception as exc:
         log.warning(
-            "User settings save failed: %s",
+            "Settings button error: %s",
             type(exc).__name__,
         )
 
@@ -455,27 +514,82 @@ async def usettings_cb(bot, query):
             show_alert=True,
         )
 
+
+@Client.on_message(
+    filters.photo
+    & filters.private
+    & filters.incoming,
+    group=0,
+)
+async def usettings_photo(bot, message):
+    """
+    Save the next photo as the thumbnail after SET THUMBNAIL.
+    """
+
+    user = message.from_user
+
+    if user is None or not _is_awaiting(user.id):
         return
 
-    await _answer(
-        query,
-        confirmation,
+    _awaiting.pop(user.id, None)
+
+    path = await uploader.store_thumbnail(
+        bot,
+        message,
+        user.id,
     )
 
-    text, markup = _menu(settings)
+    if not path:
+        try:
+            await message.reply_text(
+                THUMBNAIL_FAILED,
+                quote=True,
+                parse_mode=PM,
+            )
+
+        except RPCError:
+            pass
+
+        return
 
     try:
-        await message.edit_text(
-            text,
-            reply_markup=markup,
+        await dbmain.set_thumbnail(
+            user.id,
+            message.photo.file_id,
+        )
+
+    except Exception as exc:
+        log.warning(
+            "Thumbnail save failed: %s",
+            type(exc).__name__,
+        )
+
+    try:
+        await message.reply_text(
+            THUMBNAIL_SAVED,
+            quote=True,
             parse_mode=PM,
         )
 
-    except MessageNotModified:
+    except RPCError:
         pass
 
-    except RPCError as exc:
-        log.info(
-            "User settings menu update failed: %s",
-            type(exc).__name__,
-        )
+    # Refresh the Thumbnails panel the user came from, if it is still there.
+    panel = _panels.get(user.id)
+
+    if panel:
+        try:
+            text, markup = await _thumb_panel(
+                user.id
+            )
+
+            await bot.edit_message_text(
+                panel[0],
+                panel[1],
+                text,
+                reply_markup=markup,
+                parse_mode=PM,
+            )
+
+        except Exception:
+            pass
