@@ -1811,6 +1811,107 @@ async def _audio_metadata(path):
         }
 
 
+THUMB_DIR = os.path.join(
+    os.getcwd(),
+    "thumbs",
+)
+
+
+def thumb_path(user_id):
+    """
+    Local file of a user's custom thumbnail (kept outside TEMP_DIR,
+    which is cleaned at startup and shutdown).
+    """
+
+    return os.path.join(
+        THUMB_DIR,
+        str(int(user_id)) + ".jpg",
+    )
+
+
+async def store_thumbnail(bot, source, user_id):
+    """
+    Download a photo (a Message or a file_id), convert it to a
+    Telegram thumbnail (JPEG, max 320 px, under 200 kB) and keep it
+    as the user's thumbnail file.
+
+    Returns the file path, or None when it fails.
+    """
+
+    final = thumb_path(user_id)
+    raw = final + ".raw"
+
+    try:
+        os.makedirs(
+            THUMB_DIR,
+            exist_ok=True,
+        )
+
+        downloaded = await bot.download_media(
+            source,
+            file_name=raw,
+        )
+
+        if not downloaded:
+            return None
+
+        return await asyncio.to_thread(
+            toolkits._shrink_jpeg,
+            downloaded,
+            final,
+        )
+
+    except asyncio.CancelledError:
+        raise
+
+    except Exception as exc:
+        log.info(
+            "Thumbnail save unavailable: %s",
+            _exception_name(exc),
+        )
+
+        return None
+
+    finally:
+        toolkits.remove_file(raw)
+
+
+async def user_thumbnail(bot, user_id):
+    """
+    Return the user's custom thumbnail file path, or None.
+
+    When the local file is gone (restart or redeploy on a host with
+    temporary disk), it is rebuilt from the file_id saved in MongoDB.
+    """
+
+    path = thumb_path(user_id)
+
+    if os.path.isfile(path):
+        return path
+
+    try:
+        file_id = await dbmain.get_thumbnail(
+            user_id
+        )
+
+    except Exception as exc:
+        log.info(
+            "Thumbnail lookup failed: %s",
+            _exception_name(exc),
+        )
+
+        return None
+
+    if not file_id:
+        return None
+
+    return await store_thumbnail(
+        bot,
+        file_id,
+        user_id,
+    )
+
+
 async def _prepare_thumbnails(
     path,
     duration,
@@ -1909,14 +2010,24 @@ async def _send_whole(
                 path
             )
 
-            thumbs = await _prepare_thumbnails(
-                path,
-                metadata["duration"],
-                settings.get(
-                    "thumb_quality",
-                    "normal",
-                ),
+            custom_thumb = settings.get(
+                "thumb_path"
             )
+
+            if (
+                custom_thumb
+                and os.path.isfile(custom_thumb)
+            ):
+                video_thumb = custom_thumb
+
+            else:
+                thumbs = await _prepare_thumbnails(
+                    path,
+                    metadata["duration"],
+                    "normal",
+                )
+
+                video_thumb = thumbs["thumb"]
 
             if settings.get(
                 "video_as_document",
@@ -1926,7 +2037,7 @@ async def _send_whole(
 
                 kwargs = {
                     "document": path,
-                    "thumb": thumbs["thumb"],
+                    "thumb": video_thumb,
                     "force_document": True,
                 }
 
@@ -1938,7 +2049,7 @@ async def _send_whole(
                     "duration": metadata["duration"],
                     "width": metadata["width"],
                     "height": metadata["height"],
-                    "thumb": thumbs["thumb"],
+                    "thumb": video_thumb,
                     "supports_streaming": True,
                 }
 
@@ -2616,19 +2727,17 @@ async def _process(
         settings = {}
 
     settings = {
-        "speed_mode": settings.get(
-            "speed_mode",
-            "max",
-        ),
+        # Download speed is fixed at Max; it is no longer a user setting.
+        "speed_mode": "max",
         "video_as_document": bool(
             settings.get(
                 "video_as_document",
                 False,
             )
         ),
-        "thumb_quality": settings.get(
-            "thumb_quality",
-            "normal",
+        "thumb_path": await user_thumbnail(
+            bot,
+            user.id,
         ),
     }
 

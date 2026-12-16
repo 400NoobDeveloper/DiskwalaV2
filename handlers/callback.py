@@ -70,8 +70,9 @@ HELP_PAGES = {
         "• Normal: 2000 MiB per part\n"
         "• Premium: 4000 MiB per part\n"
         "• Larger files: automatic splitting\n\n"
-        "Use /usettings to change download speed, "
-        "video delivery and thumbnail quality.\n\n"
+        "Use /usettings to set a custom video thumbnail "
+        "and choose whether videos are sent as videos "
+        "or files.\n\n"
         "Choose a help topic below."
     ),
 
