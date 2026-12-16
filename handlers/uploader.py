@@ -3022,15 +3022,16 @@ async def _on_start(bot, message):
 
     from handlers import callback
 
-    text, markup = callback.help_page(
-        "main"
+    text, markup = callback.start_page(
+        user,
+        bot,
     )
 
     try:
         await message.reply_text(
             text,
             reply_markup=markup,
-            parse_mode=PM,
+            parse_mode=callback.START_PARSE,
             disable_web_page_preview=True,
         )
 

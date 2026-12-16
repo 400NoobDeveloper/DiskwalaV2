@@ -14,6 +14,8 @@ The us: prefix is handled by controls/usettings.py.
 Public interfaces:
     register(app)
     help_page(page)
+    start_page(user, bot)
+    START_PARSE
     wait_active(user_id)
     bs_menu()
     show_bs_menu(bot, chat_id, message_id=None, note="")
@@ -23,6 +25,7 @@ Public interfaces:
 """
 
 import asyncio
+import html
 import logging
 import time
 
@@ -43,6 +46,13 @@ from handlers import toolkits, uploader
 log = logging.getLogger("callback")
 
 PM = enums.ParseMode.DISABLED
+
+# Optional: link of your news channel, for example "https://t.me/yourchannel".
+# Leave it empty to hide the news channel line in /start.
+NEWS_CHANNEL = ""
+
+# /start text uses HTML so that the news channel can be a link.
+START_PARSE = enums.ParseMode.HTML
 
 WAIT_TIMEOUT = 300
 
@@ -237,6 +247,52 @@ def help_page(page="main"):
         HELP_PAGES[page],
         _help_markup(page),
     )
+
+
+def start_page(user, bot=None):
+    """
+    Return the /start text and keyboard (parse with START_PARSE).
+
+    The User Setting button opens the /usettings panel (us:main).
+    """
+
+    name = html.escape(
+        str(getattr(user, "first_name", "") or "there")
+    )
+
+    me = getattr(bot, "me", None)
+
+    bot_name = html.escape(
+        str(getattr(me, "first_name", "") or "your downloader bot")
+    )
+
+    text = (
+        f"Hey {name}! I'm {bot_name} - I'm here to help you "
+        "download Terabox and Diskwala files - just send me "
+        "a link! Use /settings to find out how to use me to "
+        "my full potential."
+    )
+
+    if NEWS_CHANNEL:
+        text += (
+            "\n\nJoin my "
+            f'<a href="{html.escape(NEWS_CHANNEL, quote=True)}">'
+            "news channel</a> to get information on all the "
+            "latest updates."
+        )
+
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "User Setting",
+                    callback_data="us:main",
+                )
+            ],
+        ]
+    )
+
+    return text, markup
 
 
 KEYS = {
